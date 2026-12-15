@@ -3,6 +3,7 @@
  *
  *   pnpm zoom-stress ["/mandelbrot?m=..."] [--secs 6] [--at 0.3,0.65]
  *     [--delta -40] [--size 1280x800] [--angle metal|swiftshader] [--pane mandelbrot]
+ *     [--bla on|off]
  *
  * Loads the URL from a running dev server at BASE_URL (default
  * http://localhost:5173), waits for the first render, then sends a wheel
@@ -36,6 +37,7 @@ const [width, height] = (flags.get('size') ?? '1280x800')
   .map(Number);
 const angle = flags.get('angle') ?? 'metal';
 const pane = flags.get('pane') ?? 'mandelbrot';
+const blaOn = (flags.get('bla') ?? 'on') !== 'off';
 const base = process.env.BASE_URL ?? 'http://localhost:5173';
 
 const browser = await chromium.launch({
@@ -67,6 +69,13 @@ try {
   await page.goto(base + path);
   const canvas = page.getByTestId(`${pane}-canvas`);
   await canvas.waitFor();
+  if (!blaOn) {
+    await canvas.evaluate((c) =>
+      (
+        c as unknown as { __fractal: { setBlaEnabled(on: boolean): void } }
+      ).__fractal.setBlaEnabled(false),
+    );
+  }
   await page.waitForFunction(
     (id) =>
       document.querySelector<HTMLElement>(`[data-testid=${id}-canvas]`)?.dataset

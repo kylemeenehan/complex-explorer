@@ -11,6 +11,14 @@
 // float-with-exponent ("FE": vec2 mantissa with max-abs in [0.5, 1) and a
 // shared int exponent). Once |δ| > 2^-50, the pixel switches to plain
 // float32 arithmetic, which is much faster.
+//
+// Bilinear approximation (src/math/bla.ts): where |δ| is below a node's
+// validity radius R, 2^j iterations are replaced by one step
+//   δ ← A δ + B δc,
+// with A, B and R from a table (uBla). Steps are aligned: at reference index
+// m, a level-j step exists if 2^j divides m − 1. R never grows with the
+// level, so the lookup checks the lowest stored level and climbs while the
+// next one is valid too.
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -27,6 +35,16 @@ uniform int uOrbitWidth;
 uniform int uLenA;
 uniform int uStartB;
 uniform int uLenB;
+// BLA table (RGBA32F, two texels per node; layout in src/math/bla.ts).
+const int BLA_MAX_LEVELS = 24;  // = BLA_MAX_LEVELS in bla.ts
+uniform sampler2D uBla;
+uniform int uBlaOn;
+uniform int uBlaWidth;
+uniform int uBlaMinLevel;
+uniform int uBlaLevelsA;
+uniform int uBlaLevelsB;
+uniform int uBlaStartA[BLA_MAX_LEVELS];  // node index of each stored level
+uniform int uBlaStartB[BLA_MAX_LEVELS];
 
 out vec4 outColor;
 
@@ -93,6 +111,10 @@ FE refAt(int i) {
   return FE(t.xy, int(t.z));
 }
 
+vec4 blaTexel(int t) {
+  return texelFetch(uBla, ivec2(t % uBlaWidth, t / uBlaWidth), 0);
+}
+
 const int FAST_ABOVE = -50;  // switch to float32 once δ's exponent exceeds this
 const int SLOW_BELOW = -60;  // and back to FE if it falls below this
 
@@ -123,12 +145,52 @@ void main() {
   float logZ = 0.0;
   int n = 0;
 
+  int lowMask = (1 << uBlaMinLevel) - 1;
+  float slow = exp2i(SLOW_BELOW);
+
   while (n < uMaxIter) {
-    n++;
+    // The longest valid BLA step from here: node index and length (0: none).
+    int node = -1;
+    int size = 0;
+    if (uBlaOn != 0 && m >= 1 && ((m - 1) & lowMask) == 0) {
+      bool orbitB = base != 0;
+      int levels = orbitB ? uBlaLevelsB : uBlaLevelsA;
+      int leaves = len - 2;
+      float dd = fast ? dot(d, d) : 0.0;
+      float ld = fast ? 0.0 : feLog2(dz);
+      for (int i = 0; i < levels; i++) {
+        int j = uBlaMinLevel + i;
+        int s = 1 << j;
+        if (((m - 1) & (s - 1)) != 0) break;
+        int k = (m - 1) >> j;
+        if (k >= (leaves >> j) || n + s > uMaxIter) break;
+        int nd = (orbitB ? uBlaStartB[i] : uBlaStartA[i]) + k;
+        vec4 t0 = blaTexel(2 * nd);
+        if (!(fast ? dd < t0.x * t0.x : ld < t0.y)) break;
+        node = nd;
+        size = s;
+      }
+    }
+    FE A = FE(vec2(0.0), 0);
+    FE B = A;
+    if (size > 0) {
+      vec4 t0 = blaTexel(2 * node);
+      vec4 t1 = blaTexel(2 * node + 1);
+      A = FE(t1.xy, int(t0.z));
+      B = FE(t1.zw, int(t0.w));
+      n += size;
+      m += size;
+    }
     if (fast) {
-      vec2 Zf = scale2(Z.m, Z.e);
-      d = cmul(d, 2.0 * Zf + d) + dcf;
-      m++;
+      if (size > 0) {
+        FE bdc = feMul(B, dc);
+        d = cmul(scale2(A.m, A.e), d) + scale2(bdc.m, bdc.e);
+      } else {
+        n++;
+        vec2 Zf = scale2(Z.m, Z.e);
+        d = cmul(d, 2.0 * Zf + d) + dcf;
+        m++;
+      }
       Z = refAt(base + m);
       vec2 z = scale2(Z.m, Z.e) + d;
       float z2 = dot(z, z);
@@ -143,14 +205,23 @@ void main() {
         len = uLenB;
         m = 0;
         Z = refAt(base);
-        if (max(abs(d.x), abs(d.y)) < exp2i(SLOW_BELOW)) {
+        if (max(abs(d.x), abs(d.y)) < slow) {
           fast = false;
           dz = feNorm(FE(d, 0));
         }
+      } else if (size > 0 && max(abs(d.x), abs(d.y)) < slow) {
+        // A BLA step can shrink δ a long way (|A| < 1): keep it representable.
+        fast = false;
+        dz = feNorm(FE(d, 0));
       }
     } else {
-      dz = feAdd(feMul(dz, feAdd(FE(2.0 * Z.m, Z.e), dz)), dc);
-      m++;
+      if (size > 0) {
+        dz = feAdd(feMul(A, dz), feMul(B, dc));
+      } else {
+        n++;
+        dz = feAdd(feMul(dz, feAdd(FE(2.0 * Z.m, Z.e), dz)), dc);
+        m++;
+      }
       Z = refAt(base + m);
       FE z = feAdd(Z, dz);
       float lz = feLog2(z);

@@ -5,7 +5,9 @@
  * - **direct** (shaders/fractal.frag): plain float32 escape time, used while
  *   the view is shallow enough for float32 coordinates.
  * - **perturb** (shaders/perturb.frag): perturbation against a high-precision
- *   reference orbit computed in a Web Worker. Works at any depth.
+ *   reference orbit computed in a Web Worker. Works at any depth. Once the
+ *   worker has also built the orbit's BLA table (src/math/bla.ts), pixels
+ *   skip most iterations with it.
  *
  * Frames are rendered progressively, and the amount of GPU work is bounded:
  * - A cost model (pixels × iteration limit ÷ measured throughput) sizes
@@ -33,6 +35,7 @@
  *   screenshot script can wait for a finished frame.
  */
 import type { BigComplex } from '../math/bigfloat';
+import { BLA_MAX_LEVELS, blaLog2DcMax, type BlaTable } from '../math/bla';
 import type { FractalKind } from '../math/iterate';
 import {
   bitsForRadius,
@@ -127,7 +130,7 @@ const PREVIEW_SCALES = [4, 8, 16];
  * the low side so the first frames on a slow GPU are not too heavy. They
  * adapt within a few frames to how well the GPU keeps up.
  */
-const INITIAL_THROUGHPUT = { direct: 2e7, perturb: 2e6 };
+const INITIAL_THROUGHPUT = { direct: 2e7, perturb: 2e6, bla: 2e7 };
 const MAX_THROUGHPUT = 1e11;
 /**
  * While settled, aim for the oldest pending batch to be about this old: the
@@ -140,6 +143,11 @@ const OVERDUE_MS = 400;
 const CHUNKS = { colour: colourChunk };
 
 type Mode = 'direct' | 'perturb';
+/**
+ * What the throughput estimate is kept for: BLA makes iterations far cheaper,
+ * so perturbation with and without it are estimated separately.
+ */
+type CostKey = Mode | 'bla';
 
 type Plan =
   | { mode: 'direct'; params: RenderParams; maxIter: number }
@@ -149,7 +157,25 @@ type Plan =
       maxIter: number;
       orbit: ReferenceOrbit;
       offset: { mant: [number, number]; exp: number };
+      /** The orbit's BLA table, if it is ready and serves this view. */
+      bla: BlaTable | null;
     };
+
+/**
+ * Do two plans draw the same picture (up to BLA's rounding-level error)? A
+ * job in progress then carries on with the newer plan instead of starting
+ * again, e.g. when a BLA table or an unchanged iteration suggestion arrives.
+ */
+function samePicture(a: Plan, b: Plan): boolean {
+  if (a.mode !== b.mode || a.params !== b.params || a.maxIter !== b.maxIter) {
+    return false;
+  }
+  return a.mode === 'direct' || a.orbit === (b as typeof a).orbit;
+}
+
+function costKey(plan: Plan): CostKey {
+  return plan.mode === 'perturb' && plan.bla ? 'bla' : plan.mode;
+}
 
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -233,8 +259,15 @@ export function isDeep(view: View): boolean {
   return view.r.log2() < DEEP_LOG2_RADIUS;
 }
 
-/** The reference orbit to ask for when rendering `params` (with headroom). */
-export function referenceTargetFor(params: RenderParams): OrbitTarget {
+/**
+ * The reference orbit to ask for when rendering `params` on a canvas of
+ * `size` (with headroom), with a BLA table that serves the view while the
+ * reference stays within REFRESH_REF_OFFSET_PX of its centre.
+ */
+export function referenceTargetFor(
+  params: RenderParams,
+  size: Size,
+): OrbitTarget {
   return {
     kind: params.kind,
     ref: { re: params.view.re, im: params.view.im },
@@ -247,6 +280,11 @@ export function referenceTargetFor(params: RenderParams): OrbitTarget {
     bailout: params.bailout,
     bits: bitsForRadius(params.view.r, 64),
     sampleRadius: params.autoIter ? params.view.r.toNumber() : undefined,
+    blaLog2DcMax: blaLog2DcMax(
+      params.view.r.log2(),
+      size,
+      REFRESH_REF_OFFSET_PX,
+    ),
   };
 }
 
@@ -308,6 +346,31 @@ export function referenceUsable(
   return offsetPixels(target, params, size) < maxOffset;
 }
 
+/**
+ * The orbit's BLA table, if it is ready and safe for these params: built for
+ * a bailout no larger than the pixels' (so no step jumps over an escape), and
+ * for the Mandelbrot set, serving every pixel's |δc| (the view may have moved
+ * or zoomed out since the table was built).
+ */
+export function usableBla(
+  orbit: ReferenceOrbit,
+  params: RenderParams,
+  size: Size,
+): BlaTable | null {
+  const table = orbit.bla;
+  if (!table) return null;
+  if (params.bailout < table.bailout) return null;
+  if (orbit.kind === 'julia') return table;
+  const ps = pixelSize(params.view, size);
+  const farthestPx =
+    Math.hypot(
+      ratio(params.view.re.sub(orbit.ref.re), ps),
+      ratio(params.view.im.sub(orbit.ref.im), ps),
+    ) +
+    Math.hypot(size.width, size.height) / 2;
+  return Math.log2(farthestPx) + ps.log2() <= table.log2DcMax ? table : null;
+}
+
 /** The largest tile side in TILE_SIZES whose estimated cost fits the budget. */
 export function tileSide(
   costPerPixelMs: number,
@@ -344,7 +407,7 @@ export function makeTiles(
 
 /** What the throughput estimate needs to know about a batch of GPU work. */
 export type BatchInfo = {
-  mode: Mode;
+  mode: CostKey;
   /** Estimated pixel-iterations. */
   work: number;
   /** The work as the cost model estimated it, in ms. */
@@ -365,11 +428,11 @@ export type BatchInfo = {
  * pending for longer than OVERDUE_MS halves the estimate at once.
  */
 export class ThroughputEstimator {
-  private readonly value: Record<Mode, number> = { ...INITIAL_THROUGHPUT };
+  private readonly value: Record<CostKey, number> = { ...INITIAL_THROUGHPUT };
   private latest: BatchInfo | null = null;
   private cutFor: BatchInfo | null = null;
 
-  get(mode: Mode): number {
+  get(mode: CostKey): number {
     return this.value[mode];
   }
 
@@ -425,6 +488,11 @@ export class FractalRenderer {
   private buffer!: WebGLBuffer;
   private paletteTex!: WebGLTexture;
   private orbitTex!: WebGLTexture;
+  private blaTex!: WebGLTexture;
+  /** Width in texels of the BLA table in blaTex. */
+  private blaWidth = 1;
+  /** Use BLA tables when they are ready (off only for tests and comparisons). */
+  private blaEnabled = true;
   /** GL objects exist (false while the context is lost). */
   private live = false;
   /** Two display images: `display[front]` is what is on screen. */
@@ -438,6 +506,8 @@ export class FractalRenderer {
   private orbit: ReferenceOrbit | null = null;
   private readonly references: ReferenceComputer;
   private job: Job | null = null;
+  /** What the last job drew (or is drawing), at what size. */
+  private drawn: { plan: Plan; width: number; height: number } | null = null;
   private dirty = false;
   /** Batches issued and not yet known to be finished, oldest first. */
   private batches: Batch[] = [];
@@ -484,6 +554,7 @@ export class FractalRenderer {
         orbit.suggestedMaxIter = suggested;
         if (orbit === this.orbit && this.params?.autoIter) this.invalidate();
       },
+      (orbit, table) => this.setBla(orbit, table),
     );
     if (import.meta.env.DEV) {
       // Test/debug hook: e2e tests sample rendered pixels through this.
@@ -551,6 +622,14 @@ export class FractalRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     if (this.orbit) this.uploadOrbit(this.orbit);
 
+    this.blaTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.blaTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (this.orbit?.bla) this.uploadBla(this.orbit.bla);
+
     this.display = null;
     this.shownView = null;
     this.preview = null;
@@ -567,6 +646,7 @@ export class FractalRenderer {
     // Every GL object, the fences included, died with the context.
     this.batches = [];
     this.job = null;
+    this.drawn = null;
     this.display = null;
     this.shownView = null;
     this.preview = null;
@@ -615,6 +695,33 @@ export class FractalRenderer {
     this.orbitWaiters = [];
     waiters.forEach((w) => w());
     this.invalidate();
+  }
+
+  /**
+   * Install an orbit's BLA table (normally called when the worker has built
+   * it, soon after the orbit). A render in progress with that orbit switches
+   * to it for its remaining tiles, rather than starting again (samePicture).
+   */
+  setBla(orbit: ReferenceOrbit, table: BlaTable) {
+    if (this.disposed) return;
+    orbit.bla = table;
+    if (orbit !== this.orbit) return;
+    if (this.live) this.uploadBla(table);
+    this.invalidate();
+  }
+
+  /** Turn BLA on or off (for tests and comparisons; it is on by default). */
+  setBlaEnabled(on: boolean) {
+    this.blaEnabled = on;
+    // Draw again, so the picture really is with (or without) BLA.
+    this.drawn = null;
+    this.invalidate();
+  }
+
+  /** Whether the picture on screen (or being drawn) uses BLA. For tests. */
+  get blaInUse(): boolean {
+    const plan = this.drawn?.plan;
+    return plan?.mode === 'perturb' && plan.bla !== null;
   }
 
   /** Resolves once the current params can be drawn (a reference orbit is ready if needed). */
@@ -676,6 +783,31 @@ export class FractalRenderer {
     );
   }
 
+  private uploadBla(table: BlaTable) {
+    const gl = this.gl;
+    const texels = table.data.length / 4;
+    const width = Math.min(ORBIT_TEXTURE_WIDTH, Math.max(texels, 1));
+    const height = Math.max(1, Math.ceil(texels / width));
+    let data = table.data;
+    if (data.length < width * height * 4) {
+      data = new Float32Array(width * height * 4);
+      data.set(table.data);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.blaTex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA32F,
+      width,
+      height,
+      0,
+      gl.RGBA,
+      gl.FLOAT,
+      data,
+    );
+    this.blaWidth = width;
+  }
+
   /** Decide how to draw the current params, requesting a reference orbit if needed. */
   private plan(): Plan | null {
     const params = this.params;
@@ -695,12 +827,16 @@ export class FractalRenderer {
       pending !== null && referenceUsable(pending, params, size);
     const orbit = this.orbit;
     const usable = orbit !== null && referenceUsable(orbit, params, size);
+    const bla = usable ? usableBla(orbit, params, size) : null;
     const fresh =
       usable &&
       offsetPixels(orbit, params, size) < REFRESH_REF_OFFSET_PX &&
-      orbit.bits >= bitsForRadius(params.view.r, 16);
+      orbit.bits >= bitsForRadius(params.view.r, 16) &&
+      // A table that no longer serves the view (zoomed out, or a lower
+      // bailout) calls for a new one, unless it is still being built.
+      (orbit.bla === undefined || bla !== null);
     if (!fresh && !pendingOk) {
-      this.references.request(referenceTargetFor(params));
+      this.references.request(referenceTargetFor(params, size));
     }
     if (!usable) return null;
 
@@ -734,7 +870,14 @@ export class FractalRenderer {
       }
       this.autoMaxIter = maxIter;
     }
-    return { mode: 'perturb', params, maxIter, orbit, offset };
+    return {
+      mode: 'perturb',
+      params,
+      maxIter,
+      orbit,
+      offset,
+      bla: this.blaEnabled ? bla : null,
+    };
   }
 
   private makeTarget(w: number, h: number, old: Target | null): Target {
@@ -843,12 +986,29 @@ export class FractalRenderer {
       gl.uniform1i(prog.loc('uLenA'), plan.orbit.lenA);
       gl.uniform1i(prog.loc('uStartB'), plan.orbit.startB);
       gl.uniform1i(prog.loc('uLenB'), plan.orbit.lenB);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.blaTex);
+      gl.uniform1i(prog.loc('uBla'), 2);
+      const bla = plan.bla;
+      gl.uniform1i(prog.loc('uBlaOn'), bla ? 1 : 0);
+      if (bla) {
+        gl.uniform1i(prog.loc('uBlaWidth'), this.blaWidth);
+        gl.uniform1i(prog.loc('uBlaMinLevel'), bla.minLevel);
+        gl.uniform1i(prog.loc('uBlaLevelsA'), bla.startA.length);
+        gl.uniform1i(prog.loc('uBlaLevelsB'), bla.startB.length);
+        const starts = new Int32Array(BLA_MAX_LEVELS);
+        starts.set(bla.startA);
+        gl.uniform1iv(prog.loc('uBlaStartA'), starts);
+        starts.fill(0);
+        starts.set(bla.startB);
+        gl.uniform1iv(prog.loc('uBlaStartB'), starts);
+      }
     }
   }
 
   /** Estimated GPU milliseconds per pixel for a plan. */
   private costPerPixel(plan: Plan): number {
-    return plan.maxIter / this.throughput.get(plan.mode);
+    return plan.maxIter / this.throughput.get(costKey(plan));
   }
 
   private makeJob(plan: Plan, width: number, height: number): Job {
@@ -957,6 +1117,7 @@ export class FractalRenderer {
         // Waiting for a reference orbit (setReference re-triggers). Keep
         // showing the reprojected picture meanwhile.
         this.job = null;
+        this.drawn = null;
         if (moved) this.present();
         return;
       }
@@ -965,13 +1126,30 @@ export class FractalRenderer {
         this.reportedIterations = plan.maxIter;
         this.onIterations(plan.maxIter);
       }
-      this.job = this.makeJob(plan, width, height);
+      const drawn = this.drawn;
+      if (
+        !moved &&
+        drawn &&
+        drawn.width === width &&
+        drawn.height === height &&
+        samePicture(drawn.plan, plan)
+      ) {
+        // Nothing new to see: finish the job in progress (if any) with the
+        // new plan, which may draw faster.
+        if (this.job) this.job.plan = plan;
+        drawn.plan = plan;
+      } else {
+        this.job = this.makeJob(plan, width, height);
+        this.drawn = { plan, width, height };
+      }
     }
     const job = this.job;
     if (!job || this.batches.length >= schedule.maxInFlight) {
       if (moved) this.present();
       // Keep checking until the last fences signal and the frame is done.
       if (this.batches.length > 0 || job) this.schedule();
+      // Nothing was left to draw (the new plan matched the finished picture).
+      else this.canvas.dataset.renderState = 'done';
       return;
     }
 
@@ -1038,7 +1216,7 @@ export class FractalRenderer {
 
     const issued: Batch = {
       fence: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!,
-      mode: job.plan.mode,
+      mode: costKey(job.plan),
       work: pixels * job.plan.maxIter,
       estimateMs,
       budgetMs: schedule.budgetMs,
@@ -1172,6 +1350,7 @@ export class FractalRenderer {
     gl.deleteVertexArray(this.vao);
     gl.deleteTexture(this.paletteTex);
     gl.deleteTexture(this.orbitTex);
+    gl.deleteTexture(this.blaTex);
     for (const t of [...(this.display ?? []), this.preview]) {
       if (t) {
         gl.deleteFramebuffer(t.framebuffer);

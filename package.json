@@ -15,6 +15,7 @@
     "test:e2e": "playwright test",
     "shot": "node scripts/shot.ts",
     "zoom-stress": "node scripts/zoom-stress.ts",
+    "render-time": "node scripts/render-time.ts",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm test:e2e",
     "prepare": "husky"
   },

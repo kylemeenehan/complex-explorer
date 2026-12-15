@@ -16,7 +16,7 @@ import LinkIcon from '@mui/icons-material/Link';
 import TuneIcon from '@mui/icons-material/Tune';
 import { ControlPanel } from '../components/ControlPanel';
 import type { PageKind } from '../state/app-state';
-import { AppStateProvider, useAppState } from '../state/AppStateContext';
+import { AppStateProvider, useAppActions } from '../state/AppStateContext';
 import { ExportMenu } from './ExportMenu';
 import { HelpDialog } from './HelpDialog';
 import { PresetsMenu } from './PresetsMenu';
@@ -62,7 +62,7 @@ export function ExplorerShell({
 }
 
 function ShellLayout({ children }: { children: ReactNode }) {
-  const { page, linkTo } = useAppState();
+  const { page, linkTo } = useAppActions();
   const navigate = useNavigate();
   const wide = useMediaQuery('(min-width: 900px)');
   const [panelOpen, setPanelOpen] = useState(() =>

@@ -7,14 +7,28 @@
  * - **perturb** (shaders/perturb.frag): perturbation against a high-precision
  *   reference orbit computed in a Web Worker. Works at any depth.
  *
- * Frames are rendered progressively. Work goes into an offscreen framebuffer
- * in tiles, centre first, after a quick quarter-resolution preview. A GPU
- * fence measures how much work fits in a frame, so cheap views appear in one
- * frame and very deep views fill in without freezing the page.
+ * Frames are rendered progressively, and the amount of GPU work is bounded:
+ * - A cost model (pixels × iteration limit ÷ measured throughput) sizes
+ *   every draw call and every frame's batch to a few milliseconds, so the
+ *   page and its input stay responsive and a mobile GPU never runs long
+ *   enough to trip its watchdog (which loses the context).
+ * - Each frame draws into an offscreen "display" image that holds exactly
+ *   what is on screen. When the view changes, the previous display image is
+ *   first reprojected to the new view (moved and scaled, see
+ *   shaders/reproject.frag), so panning and zooming track the input at
+ *   display rate even when the fractal itself takes seconds.
+ * - Expensive views then get a tiled low-resolution preview, then full
+ *   resolution tiles, centre first. GPU fences pace the work: the queue is
+ *   held to about TARGET_LATENCY_MS, and throughput is adapted to that.
+ * - While the view is moving, frames carry little work and always present;
+ *   once it settles, they carry more and present only now and then (see
+ *   SCHEDULES).
  *
  * Other details:
  * - Shaders, buffers and textures are created once, not per frame.
- * - The canvas tracks its CSS size × devicePixelRatio through a ResizeObserver.
+ * - The canvas tracks its CSS size × devicePixelRatio (capped at
+ *   MAX_DEVICE_PIXEL_RATIO) through a ResizeObserver.
+ * - A lost WebGL context is restored when the browser allows it.
  * - The canvas gets `data-render-state="pending" | "done"`, so tests and the
  *   screenshot script can wait for a finished frame.
  */
@@ -25,7 +39,7 @@ import {
   type OrbitTarget,
   type ReferenceOrbit,
 } from '../math/reference-orbit';
-import { pixelSize, ratio, type View } from '../math/viewport';
+import { pixelSize, ratio, reprojection, type View } from '../math/viewport';
 import { resolveIncludes } from './glsl';
 import { buildPalette, PALETTE_SIZE, type PaletteId } from './palettes';
 import {
@@ -35,6 +49,7 @@ import {
 import vertexSource from './shaders/fullscreen.vert?raw';
 import fractalSource from './shaders/fractal.frag?raw';
 import perturbSource from './shaders/perturb.frag?raw';
+import reprojectSource from './shaders/reproject.frag?raw';
 import colourChunk from './shaders/colour.glsl?raw';
 
 export type { FractalKind };
@@ -65,10 +80,66 @@ const MAX_REF_OFFSET_PX = 4096;
 /** Past this offset a fresh reference is requested in the background. */
 const REFRESH_REF_OFFSET_PX = 768;
 const ORBIT_TEXTURE_WIDTH = 4096;
-const TILE = 256;
-const PREVIEW_SCALE = 4;
+
+/** Device pixels per CSS pixel are capped at this (3× phones render at 2×). */
+export const MAX_DEVICE_PIXEL_RATIO = 2;
+/** Tile sides to choose from, largest first. */
+const TILE_SIZES = [256, 128, 64, 32, 16];
+/** Target GPU time of one draw call. */
+const DRAW_BUDGET_MS = 6;
+/**
+ * How frames share the GPU. Measured in Chrome on Apple silicon:
+ * - A frame that updates the canvas waits for all GPU work queued before it:
+ *   4 ms of fractal work per presented frame halved the frame rate, and
+ *   2 ms still dropped frames now and then. 1 ms held 60 fps.
+ * - Work in frames that don't update the canvas costs the page nothing
+ *   (24 ms per frame still ran at 60 fps).
+ * - Small batches run slowly: per-frame batches of 12, 24 and 48 ms got
+ *   39%, 51% and 61% of the GPU's throughput on one big submission. The GPU
+ *   does best with work always queued.
+ * - A fence is seen to have signalled only 3–4 frames (50–70 ms) after it
+ *   was issued, however little work it covered.
+ * So while the view is moving, frames carry very little work and always
+ * present (the reprojected picture keeps up with the input). Once it has
+ * settled, frames carry much more work, enough is kept queued to keep the
+ * GPU busy, and the canvas is updated only now and then. Only the settled
+ * schedule adapts the throughput estimate.
+ */
+const SCHEDULES = {
+  interactive: {
+    budgetMs: 1,
+    maxInFlight: 2,
+    presentEveryMs: 0,
+    adapt: false,
+  },
+  // Queued work is held to about TARGET_LATENCY_MS (see ThroughputEstimator):
+  // far below GPU watchdog limits, and only a brief wait for the first frame
+  // of a new gesture.
+  settled: { budgetMs: 24, maxInFlight: 8, presentEveryMs: 250, adapt: true },
+};
+type Schedule = (typeof SCHEDULES)[keyof typeof SCHEDULES];
+/** The view counts as moving for this long after it last changed. */
+const INTERACTION_MS = 250;
+/** Resolution divisors for the preview of views that take several frames. */
+const PREVIEW_SCALES = [4, 8, 16];
+/**
+ * Starting guesses for throughput in pixel-iterations per millisecond, on
+ * the low side so the first frames on a slow GPU are not too heavy. They
+ * adapt within a few frames to how well the GPU keeps up.
+ */
+const INITIAL_THROUGHPUT = { direct: 2e7, perturb: 2e6 };
+const MAX_THROUGHPUT = 1e11;
+/**
+ * While settled, aim for the oldest pending batch to be about this old: the
+ * fence lag plus around 100 ms of queued work.
+ */
+const TARGET_LATENCY_MS = 150;
+/** A batch still pending after this long means the estimate is far too high. */
+const OVERDUE_MS = 400;
 
 const CHUNKS = { colour: colourChunk };
+
+type Mode = 'direct' | 'perturb';
 
 type Plan =
   | { mode: 'direct'; params: RenderParams; maxIter: number }
@@ -82,13 +153,19 @@ type Plan =
 
 type Rect = { x: number; y: number; width: number; height: number };
 
-type Job = {
-  plan: Plan;
+/** One resolution of a job: scale 1 is the display itself, >1 a preview. */
+type Pass = {
+  scale: number;
+  width: number;
+  height: number;
   tiles: Rect[];
   next: number;
-  preview: boolean;
-  started: boolean;
 };
+
+type Job = { plan: Plan; passes: Pass[]; pass: number };
+
+/** GPU work issued in one frame, with the fence that says when it is done. */
+type Batch = BatchInfo & { fence: WebGLSync };
 
 type Target = {
   framebuffer: WebGLFramebuffer;
@@ -97,11 +174,21 @@ type Target = {
   height: number;
 };
 
+/** The WebGL context was lost: wait for `webglcontextrestored`. */
+class ContextLostError extends Error {
+  constructor() {
+    super('The WebGL context was lost.');
+  }
+}
+
 function compile(gl: WebGL2RenderingContext, type: GLenum, source: string) {
-  const shader = gl.createShader(type)!;
+  const shader = gl.createShader(type);
+  if (!shader) throw new ContextLostError();
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    // A lost context reports every shader as failed, with no log.
+    if (gl.isContextLost()) throw new ContextLostError();
     const log = gl.getShaderInfoLog(shader);
     gl.deleteShader(shader);
     throw new Error(`Shader compile failed: ${log}`);
@@ -117,6 +204,7 @@ class Program {
   constructor(gl: WebGL2RenderingContext, vs: string, fs: string) {
     this.gl = gl;
     const program = gl.createProgram();
+    if (!program) throw new ContextLostError();
     const v = compile(gl, gl.VERTEX_SHADER, vs);
     const f = compile(gl, gl.FRAGMENT_SHADER, resolveIncludes(fs, CHUNKS));
     gl.attachShader(program, v);
@@ -126,6 +214,7 @@ class Program {
     gl.deleteShader(v);
     gl.deleteShader(f);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      if (gl.isContextLost()) throw new ContextLostError();
       throw new Error(`Shader link failed: ${gl.getProgramInfoLog(program)}`);
     }
     this.program = program;
@@ -164,6 +253,25 @@ export function referenceTargetFor(params: RenderParams): OrbitTarget {
 /** Upper bound for automatically chosen iteration counts. */
 export const MAX_AUTO_ITER = 400_000;
 
+/**
+ * Hysteresis for automatic iteration limits: keep the previous limit while
+ * the desired one is within [0.8×, 1.25×] of it, so the picture doesn't
+ * change every time a new reference orbit suggests a slightly different one.
+ */
+export function stableMaxIter(
+  previous: number | null,
+  desired: number,
+): number {
+  if (
+    previous !== null &&
+    desired >= previous * 0.8 &&
+    desired <= previous * 1.25
+  ) {
+    return previous;
+  }
+  return desired;
+}
+
 type Size = { width: number; height: number };
 
 /** How far (in pixels) the view centre is from a reference point. */
@@ -200,6 +308,100 @@ export function referenceUsable(
   return offsetPixels(target, params, size) < maxOffset;
 }
 
+/** The largest tile side in TILE_SIZES whose estimated cost fits the budget. */
+export function tileSide(
+  costPerPixelMs: number,
+  budgetMs = DRAW_BUDGET_MS,
+): number {
+  return (
+    TILE_SIZES.find((s) => s * s * costPerPixelMs <= budgetMs) ??
+    TILE_SIZES[TILE_SIZES.length - 1]
+  );
+}
+
+/** Split `area` into tiles of at most side × side, nearest to (cx, cy) first. */
+export function makeTiles(
+  area: Rect,
+  side: number,
+  cx = area.x + area.width / 2,
+  cy = area.y + area.height / 2,
+): Rect[] {
+  const tiles: Rect[] = [];
+  for (let y = area.y; y < area.y + area.height; y += side) {
+    for (let x = area.x; x < area.x + area.width; x += side) {
+      tiles.push({
+        x,
+        y,
+        width: Math.min(side, area.x + area.width - x),
+        height: Math.min(side, area.y + area.height - y),
+      });
+    }
+  }
+  const d = (t: Rect) =>
+    Math.hypot(t.x + t.width / 2 - cx, t.y + t.height / 2 - cy);
+  return tiles.sort((a, b) => d(a) - d(b));
+}
+
+/** What the throughput estimate needs to know about a batch of GPU work. */
+export type BatchInfo = {
+  mode: Mode;
+  /** Estimated pixel-iterations. */
+  work: number;
+  /** The work as the cost model estimated it, in ms. */
+  estimateMs: number;
+  /** The budget it was issued under, in ms. */
+  budgetMs: number;
+  /** performance.now() when it was issued. */
+  issuedAt: number;
+};
+
+/**
+ * Estimates GPU throughput (pixel-iterations per ms) for each shader, by
+ * holding queue latency near a target. Fence status arrives a few frames
+ * late, so single timings mean little, but the age of the oldest pending
+ * batch is robust: it stays near the fence lag while the GPU keeps up and
+ * grows when it falls behind. After each full batch the estimate grows if
+ * that age is under TARGET_LATENCY_MS and shrinks if it is over. A batch
+ * pending for longer than OVERDUE_MS halves the estimate at once.
+ */
+export class ThroughputEstimator {
+  private readonly value: Record<Mode, number> = { ...INITIAL_THROUGHPUT };
+  private latest: BatchInfo | null = null;
+  private cutFor: BatchInfo | null = null;
+
+  get(mode: Mode): number {
+    return this.value[mode];
+  }
+
+  issued(batch: BatchInfo) {
+    this.latest = batch;
+  }
+
+  /**
+   * At the start of a frame, with the oldest batch still pending (if any)
+   * and whether the frame's schedule adapts the estimate.
+   */
+  frame(now: number, oldestPending: BatchInfo | null, adapt: boolean) {
+    const age = oldestPending ? now - oldestPending.issuedAt : 0;
+    if (oldestPending && age > OVERDUE_MS) {
+      if (oldestPending !== this.cutFor) {
+        this.value[oldestPending.mode] /= 2;
+        this.cutFor = oldestPending;
+      }
+      return;
+    }
+    const latest = this.latest;
+    if (!adapt || !latest || latest.estimateMs < latest.budgetMs / 2) return;
+    const factor = age > TARGET_LATENCY_MS ? 0.8 : 1.1;
+    this.value[latest.mode] = Math.min(
+      this.value[latest.mode] * factor,
+      MAX_THROUGHPUT,
+    );
+    // One adjustment per batch issued.
+    this.latest = null;
+  }
+}
+
 export type RendererOptions = {
   /** Track the canvas's CSS size (default true). Off for offscreen export. */
   autoResize?: boolean;
@@ -209,6 +411,8 @@ export type RendererOptions = {
   onReferenceProgress?: (p: ReferenceProgress) => void;
   /** The iteration limit actually used, whenever it changes. */
   onIterations?: (maxIter: number) => void;
+  /** The WebGL context was lost (true) or has been restored (false). */
+  onContextLost?: (lost: boolean) => void;
 };
 
 export class FractalRenderer {
@@ -216,11 +420,18 @@ export class FractalRenderer {
   private gl: WebGL2RenderingContext;
   private direct!: Program;
   private perturb!: Program;
+  private reproject!: Program;
   private vao!: WebGLVertexArrayObject;
   private buffer!: WebGLBuffer;
   private paletteTex!: WebGLTexture;
   private orbitTex!: WebGLTexture;
-  private main: Target | null = null;
+  /** GL objects exist (false while the context is lost). */
+  private live = false;
+  /** Two display images: `display[front]` is what is on screen. */
+  private display: [Target, Target] | null = null;
+  private front = 0;
+  /** The view shown by display[front], for reprojection. */
+  private shownView: View | null = null;
   private preview: Target | null = null;
   private loadedPalette: PaletteId | null = null;
   private params: RenderParams | null = null;
@@ -228,14 +439,19 @@ export class FractalRenderer {
   private readonly references: ReferenceComputer;
   private job: Job | null = null;
   private dirty = false;
-  private fence: WebGLSync | null = null;
-  private fenceFrames = 0;
-  /** Tiles per frame; adapts to what the GPU manages within a frame. */
-  private batch = 16;
+  /** Batches issued and not yet known to be finished, oldest first. */
+  private batches: Batch[] = [];
+  private readonly throughput = new ThroughputEstimator();
+  /** performance.now() when the view last changed. */
+  private viewChangedAt = -Infinity;
+  /** The automatic iteration limit last used (for stableMaxIter). */
+  private autoMaxIter: number | null = null;
+  private presentedAt = -Infinity;
   private frame = 0;
   private resizeObserver?: ResizeObserver;
   private disposed = false;
   private readonly onError: (error: Error) => void;
+  private readonly onContextLost: (lost: boolean) => void;
   private orbitWaiters: (() => void)[] = [];
   private readonly onIterations: (maxIter: number) => void;
   private reportedIterations = 0;
@@ -244,6 +460,7 @@ export class FractalRenderer {
     this.canvas = canvas;
     this.onError = options.onError ?? ((e) => console.error(e));
     this.onIterations = options.onIterations ?? (() => {});
+    this.onContextLost = options.onContextLost ?? (() => {});
     const gl = canvas.getContext('webgl2', {
       antialias: false,
       depth: false,
@@ -252,10 +469,21 @@ export class FractalRenderer {
     });
     if (!gl) throw new Error('WebGL2 is not available in this browser.');
     this.gl = gl;
-    this.init();
+    canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    try {
+      this.init();
+    } catch (err) {
+      // A context lost already will be restored later; anything else is fatal.
+      if (!(err instanceof ContextLostError)) throw err;
+    }
     this.references = new ReferenceComputer(
       (orbit) => this.setReference(orbit),
       options.onReferenceProgress ?? (() => {}),
+      (orbit, suggested) => {
+        orbit.suggestedMaxIter = suggested;
+        if (orbit === this.orbit && this.params?.autoIter) this.invalidate();
+      },
     );
     if (import.meta.env.DEV) {
       // Test/debug hook: e2e tests sample rendered pixels through this.
@@ -263,9 +491,6 @@ export class FractalRenderer {
         canvas as HTMLCanvasElement & { __fractal?: FractalRenderer }
       ).__fractal = this;
     }
-
-    canvas.addEventListener('webglcontextlost', this.handleContextLost);
-    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
 
     if (options.autoResize ?? true) {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -278,7 +503,8 @@ export class FractalRenderer {
         const height = box
           ? box.blockSize
           : Math.round(entry.contentRect.height * dpr);
-        this.setSize(width, height);
+        const k = Math.min(1, MAX_DEVICE_PIXEL_RATIO / dpr);
+        this.setSize(Math.round(width * k), Math.round(height * k));
       });
       try {
         this.resizeObserver.observe(canvas, {
@@ -292,8 +518,10 @@ export class FractalRenderer {
 
   private init() {
     const gl = this.gl;
+    if (gl.isContextLost()) throw new ContextLostError();
     this.direct = new Program(gl, vertexSource, fractalSource);
     this.perturb = new Program(gl, vertexSource, perturbSource);
+    this.reproject = new Program(gl, vertexSource, reprojectSource);
 
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -323,24 +551,40 @@ export class FractalRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     if (this.orbit) this.uploadOrbit(this.orbit);
 
-    this.main = null;
+    this.display = null;
+    this.shownView = null;
     this.preview = null;
-    this.fence = null;
+    this.batches = [];
+    this.live = true;
   }
 
   private handleContextLost = (e: Event) => {
+    // preventDefault tells the browser we want the context back.
     e.preventDefault();
     cancelAnimationFrame(this.frame);
     this.frame = 0;
+    this.live = false;
+    // Every GL object, the fences included, died with the context.
+    this.batches = [];
+    this.job = null;
+    this.display = null;
+    this.shownView = null;
+    this.preview = null;
+    this.dirty = true;
+    this.onContextLost(true);
   };
 
   private handleContextRestored = () => {
     try {
       this.init();
-      this.invalidate();
     } catch (err) {
+      // Lost again already: wait for the next restore.
+      if (err instanceof ContextLostError) return;
       this.onError(err as Error);
+      return;
     }
+    this.onContextLost(false);
+    this.invalidate();
   };
 
   /** Set the backing-store size in device pixels. */
@@ -355,6 +599,9 @@ export class FractalRenderer {
   }
 
   setParams(params: RenderParams, { draw = true } = {}) {
+    if (this.params && this.params.view !== params.view) {
+      this.viewChangedAt = performance.now();
+    }
     this.params = params;
     if (draw) this.invalidate();
   }
@@ -363,7 +610,7 @@ export class FractalRenderer {
   setReference(orbit: ReferenceOrbit) {
     if (this.disposed) return;
     this.orbit = orbit;
-    this.uploadOrbit(orbit);
+    if (this.live) this.uploadOrbit(orbit);
     const waiters = this.orbitWaiters;
     this.orbitWaiters = [];
     waiters.forEach((w) => w());
@@ -379,6 +626,11 @@ export class FractalRenderer {
       };
       check();
     });
+  }
+
+  /** The view currently on screen (possibly a reprojected placeholder). For tests. */
+  get presentedView(): View | null {
+    return this.shownView;
   }
 
   private invalidate() {
@@ -437,9 +689,10 @@ export class FractalRenderer {
       height: this.gl.drawingBufferHeight,
     };
     const pending = this.references.pending;
+    // A request in progress is left to finish if it will be able to draw
+    // this view: restarting it on every move could mean it never finishes.
     const pendingOk =
-      pending !== null &&
-      referenceUsable(pending, params, size, REFRESH_REF_OFFSET_PX);
+      pending !== null && referenceUsable(pending, params, size);
     const orbit = this.orbit;
     const usable = orbit !== null && referenceUsable(orbit, params, size);
     const fresh =
@@ -467,44 +720,65 @@ export class FractalRenderer {
         }
       : { mant: [0, 0] as [number, number], exp: -100000 };
     let maxIter = params.maxIter;
-    if (params.autoIter && orbit.suggestedMaxIter) {
-      maxIter = Math.max(maxIter, orbit.suggestedMaxIter);
+    if (params.autoIter) {
+      let desired = Math.max(maxIter, orbit.suggestedMaxIter ?? 0);
+      // While this orbit's suggestion is still being computed, don't drop
+      // below the limit in use: it will most likely be needed again.
+      if (orbit.suggestedMaxIter === undefined && this.autoMaxIter !== null) {
+        desired = Math.max(desired, this.autoMaxIter);
+      }
+      maxIter = stableMaxIter(this.autoMaxIter, desired);
       // Don't run past the end of an unfinished reference.
-      if (orbit.lenA > orbit.maxIter)
+      if (orbit.lenA > orbit.maxIter) {
         maxIter = Math.min(maxIter, orbit.maxIter);
+      }
+      this.autoMaxIter = maxIter;
     }
     return { mode: 'perturb', params, maxIter, orbit, offset };
   }
 
-  private ensureTargets(width: number, height: number) {
+  private makeTarget(w: number, h: number, old: Target | null): Target {
     const gl = this.gl;
-    const make = (w: number, h: number, old: Target | null): Target => {
-      if (old && old.width === w && old.height === h) return old;
-      if (old) {
-        gl.deleteFramebuffer(old.framebuffer);
-        gl.deleteTexture(old.texture);
-      }
-      const texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      const framebuffer = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.TEXTURE_2D,
-        texture,
-        0,
-      );
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { framebuffer, texture, width: w, height: h };
-    };
-    this.main = make(width, height, this.main);
-    this.preview = make(
-      Math.max(1, Math.ceil(width / PREVIEW_SCALE)),
-      Math.max(1, Math.ceil(height / PREVIEW_SCALE)),
+    if (old && old.width === w && old.height === h) return old;
+    if (old) {
+      gl.deleteFramebuffer(old.framebuffer);
+      gl.deleteTexture(old.texture);
+    }
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      texture,
+      0,
+    );
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { framebuffer, texture, width: w, height: h };
+  }
+
+  private ensureTargets(width: number, height: number) {
+    const old = this.display;
+    if (!old || old[0].width !== width || old[0].height !== height) {
+      // A new size: the old picture can't be reprojected.
+      this.display = [
+        this.makeTarget(width, height, old?.[0] ?? null),
+        this.makeTarget(width, height, old?.[1] ?? null),
+      ];
+      this.shownView = null;
+    }
+    this.preview = this.makeTarget(
+      Math.max(1, Math.ceil(width / PREVIEW_SCALES[0])),
+      Math.max(1, Math.ceil(height / PREVIEW_SCALES[0])),
       this.preview,
     );
   }
@@ -572,145 +846,256 @@ export class FractalRenderer {
     }
   }
 
-  private makeTiles(width: number, height: number): Rect[] {
-    const tiles: Rect[] = [];
-    for (let y = 0; y < height; y += TILE) {
-      for (let x = 0; x < width; x += TILE) {
-        tiles.push({
-          x,
-          y,
-          width: Math.min(TILE, width - x),
-          height: Math.min(TILE, height - y),
-        });
-      }
+  /** Estimated GPU milliseconds per pixel for a plan. */
+  private costPerPixel(plan: Plan): number {
+    return plan.maxIter / this.throughput.get(plan.mode);
+  }
+
+  private makeJob(plan: Plan, width: number, height: number): Job {
+    const perPixel = this.costPerPixel(plan);
+    const fullMs = width * height * perPixel;
+    const passes: Pass[] = [];
+    if (fullMs > SCHEDULES.settled.budgetMs) {
+      // Too much for one frame: show a coarse preview first, coarse enough
+      // to take no more than a couple of frames.
+      const scale =
+        PREVIEW_SCALES.find(
+          (s) => fullMs / (s * s) <= 2 * SCHEDULES.settled.budgetMs,
+        ) ?? PREVIEW_SCALES[PREVIEW_SCALES.length - 1];
+      const w = Math.max(1, Math.ceil(width / scale));
+      const h = Math.max(1, Math.ceil(height / scale));
+      passes.push({
+        scale,
+        width: w,
+        height: h,
+        tiles: makeTiles({ x: 0, y: 0, width: w, height: h }, TILE_SIZES[0]),
+        next: 0,
+      });
     }
-    const cx = width / 2;
-    const cy = height / 2;
-    const d = (t: Rect) =>
-      Math.hypot(t.x + t.width / 2 - cx, t.y + t.height / 2 - cy);
-    return tiles.sort((a, b) => d(a) - d(b));
+    passes.push({
+      scale: 1,
+      width,
+      height,
+      tiles: makeTiles({ x: 0, y: 0, width, height }, TILE_SIZES[0]),
+      next: 0,
+    });
+    return { plan, passes, pass: 0 };
+  }
+
+  /**
+   * Draw the image of display[front] (showing shownView) moved and scaled
+   * to `view` into the other display image, and make that the front.
+   */
+  private reprojectTo(view: View) {
+    const gl = this.gl;
+    const [a, b] = this.display!;
+    const from = this.front === 0 ? a : b;
+    const to = this.front === 0 ? b : a;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, to.framebuffer);
+    gl.viewport(0, 0, to.width, to.height);
+    gl.disable(gl.SCISSOR_TEST);
+    const map = this.shownView
+      ? reprojection(this.shownView, view, {
+          width: to.width,
+          height: to.height,
+        })
+      : null;
+    if (map && Number.isFinite(map.scale) && map.scale > 0) {
+      const prog = this.reproject;
+      gl.useProgram(prog.program);
+      gl.bindVertexArray(this.vao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, from.texture);
+      gl.uniform1i(prog.loc('uPrevious'), 0);
+      gl.uniform2f(prog.loc('uResolution'), to.width, to.height);
+      gl.uniform1f(prog.loc('uScale'), map.scale);
+      // Screen y is down, GL's is up.
+      gl.uniform2f(prog.loc('uShift'), map.dx, -map.dy);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    } else {
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    this.front = 1 - this.front;
+    this.shownView = view;
   }
 
   private tick() {
     const gl = this.gl;
-    if (gl.isContextLost()) return;
+    if (gl.isContextLost() || !this.live) return;
 
-    // Don't queue more GPU work until the previous batch has finished.
-    if (this.fence) {
-      const status = gl.clientWaitSync(this.fence, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) {
-        this.fenceFrames++;
-        this.schedule();
+    // Retire finished batches and update the throughput estimate.
+    const now = performance.now();
+    while (
+      this.batches.length > 0 &&
+      gl.clientWaitSync(this.batches[0].fence, 0, 0) !== gl.TIMEOUT_EXPIRED
+    ) {
+      gl.deleteSync(this.batches.shift()!.fence);
+    }
+    if (this.batches.length === 0 && !this.job && !this.dirty) {
+      // The GPU has finished everything issued, so a completed job is on screen.
+      this.canvas.dataset.renderState = 'done';
+    }
+    const schedule: Schedule =
+      now - this.viewChangedAt < INTERACTION_MS
+        ? SCHEDULES.interactive
+        : SCHEDULES.settled;
+    this.throughput.frame(now, this.batches[0] ?? null, schedule.adapt);
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    let moved = false;
+    if (this.dirty && this.params) {
+      this.ensureTargets(width, height);
+      const view = this.params.view;
+      if (this.shownView !== view) {
+        // Show the last picture moved to the new view straight away.
+        this.reprojectTo(view);
+        moved = true;
+      }
+      const plan = this.plan();
+      if (!plan) {
+        // Waiting for a reference orbit (setReference re-triggers). Keep
+        // showing the reprojected picture meanwhile.
+        this.job = null;
+        if (moved) this.present();
         return;
       }
-      gl.deleteSync(this.fence);
-      this.fence = null;
-      // The GPU has finished everything issued, so a completed job is on screen.
-      if (!this.job && !this.dirty) this.canvas.dataset.renderState = 'done';
-      if (this.fenceFrames === 0) this.batch = Math.min(this.batch * 2, 4096);
-      else if (this.fenceFrames > 2) {
-        this.batch = Math.max(1, Math.floor(this.batch / 2));
-      }
-      this.fenceFrames = 0;
-    }
-
-    if (this.dirty) {
-      const plan = this.plan();
-      if (!plan) return; // waiting for a reference orbit; setReference re-triggers
       this.dirty = false;
-      const width = gl.drawingBufferWidth;
-      const height = gl.drawingBufferHeight;
-      this.ensureTargets(width, height);
       if (plan.maxIter !== this.reportedIterations) {
         this.reportedIterations = plan.maxIter;
         this.onIterations(plan.maxIter);
       }
-      this.job = {
-        plan,
-        tiles: this.makeTiles(width, height),
-        next: 0,
-        preview: false,
-        started: false,
-      };
+      this.job = this.makeJob(plan, width, height);
     }
     const job = this.job;
-    if (!job) return;
+    if (!job || this.batches.length >= schedule.maxInFlight) {
+      if (moved) this.present();
+      // Keep checking until the last fences signal and the frame is done.
+      if (this.batches.length > 0 || job) this.schedule();
+      return;
+    }
 
-    const main = this.main!;
-    const remaining = job.tiles.length - job.next;
-    if (!job.started && remaining > this.batch) {
-      // Too much for one frame: show a quarter-resolution preview first.
-      const preview = this.preview!;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, preview.framebuffer);
-      gl.viewport(0, 0, preview.width, preview.height);
+    const display = this.display![this.front];
+    const preview = this.preview!;
+    const perPixel = this.costPerPixel(job.plan);
+    // Tiles are queued at the largest size and split as the throughput
+    // estimate requires, so they grow again as the estimate improves.
+    // No tile may exceed the frame's budget: one 4 ms tile per presented
+    // frame already halves the frame rate.
+    const side = tileSide(
+      perPixel,
+      Math.min(DRAW_BUDGET_MS, schedule.budgetMs),
+    );
+    const firstPass = job.pass;
+    let estimateMs = 0;
+    let pixels = 0;
+    while (job.pass < job.passes.length) {
+      const pass = job.passes[job.pass];
+      const target = pass.scale === 1 ? display : preview;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+      gl.viewport(0, 0, pass.width, pass.height);
+      this.applyPlan(job.plan, pass.width, pass.height);
+      gl.enable(gl.SCISSOR_TEST);
+      const first = pass.next;
+      while (pass.next < pass.tiles.length) {
+        const t = pass.tiles[pass.next];
+        if (t.width > side || t.height > side) {
+          const parts = makeTiles(t, side, pass.width / 2, pass.height / 2);
+          pass.tiles.splice(pass.next, 1, ...parts);
+          continue;
+        }
+        const ms = t.width * t.height * perPixel;
+        // Always draw at least one tile per frame.
+        if (estimateMs > 0 && estimateMs + ms > schedule.budgetMs) break;
+        // Preview tiles get a one-texel apron: they are scaled up with
+        // linear filtering, which reads just beyond each tile's edge.
+        const apron = pass.scale === 1 ? 0 : 1;
+        gl.scissor(
+          t.x - apron,
+          t.y - apron,
+          t.width + 2 * apron,
+          t.height + 2 * apron,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        estimateMs += ms;
+        pixels += t.width * t.height;
+        pass.next++;
+      }
       gl.disable(gl.SCISSOR_TEST);
-      this.applyPlan(job.plan, preview.width, preview.height);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      job.preview = true;
+      if (pass.scale !== 1) this.blitPreview(pass, first, display);
+      if (pass.next < pass.tiles.length) break;
+      job.pass++;
     }
-    job.started = true;
-
-    const count = Math.min(this.batch, remaining);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, main.framebuffer);
-    gl.viewport(0, 0, main.width, main.height);
-    this.applyPlan(job.plan, main.width, main.height);
-    gl.enable(gl.SCISSOR_TEST);
-    for (let i = job.next; i < job.next + count; i++) {
-      const t = job.tiles[i];
-      gl.scissor(t.x, t.y, t.width, t.height);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const finished = job.pass >= job.passes.length;
+    if (
+      moved ||
+      finished ||
+      job.pass !== firstPass ||
+      now - this.presentedAt >= schedule.presentEveryMs
+    ) {
+      this.present();
     }
-    gl.disable(gl.SCISSOR_TEST);
-    job.next += count;
-    this.present(job);
 
-    this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    const issued: Batch = {
+      fence: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!,
+      mode: job.plan.mode,
+      work: pixels * job.plan.maxIter,
+      estimateMs,
+      budgetMs: schedule.budgetMs,
+      issuedAt: performance.now(),
+    };
+    this.batches.push(issued);
+    this.throughput.issued(issued);
     gl.flush();
-    if (job.next >= job.tiles.length) this.job = null;
+    if (finished) this.job = null;
     this.schedule();
   }
 
-  /** Copy what's been rendered so far to the canvas. */
-  private present(job: Job) {
+  /** Scale preview tiles [first, pass.next) up into the display image. */
+  private blitPreview(pass: Pass, first: number, display: Target) {
     const gl = this.gl;
-    const main = this.main!;
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    const blitRect = (r: Rect) =>
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.preview!.framebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, display.framebuffer);
+    const sx = display.width / pass.width;
+    const sy = display.height / pass.height;
+    for (let i = first; i < pass.next; i++) {
+      const t = pass.tiles[i];
       gl.blitFramebuffer(
-        r.x,
-        r.y,
-        r.x + r.width,
-        r.y + r.height,
-        r.x,
-        r.y,
-        r.x + r.width,
-        r.y + r.height,
+        t.x,
+        t.y,
+        t.x + t.width,
+        t.y + t.height,
+        Math.round(t.x * sx),
+        Math.round(t.y * sy),
+        Math.round((t.x + t.width) * sx),
+        Math.round((t.y + t.height) * sy),
         gl.COLOR_BUFFER_BIT,
-        gl.NEAREST,
+        gl.LINEAR,
       );
-    if (job.next >= job.tiles.length) {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.framebuffer);
-      blitRect({ x: 0, y: 0, width: main.width, height: main.height });
-    } else {
-      if (job.preview) {
-        const preview = this.preview!;
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, preview.framebuffer);
-        gl.blitFramebuffer(
-          0,
-          0,
-          preview.width,
-          preview.height,
-          0,
-          0,
-          main.width,
-          main.height,
-          gl.COLOR_BUFFER_BIT,
-          gl.LINEAR,
-        );
-      }
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, main.framebuffer);
-      for (let i = 0; i < job.next; i++) blitRect(job.tiles[i]);
     }
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  }
+
+  /** Copy the display image to the canvas. */
+  private present() {
+    const gl = this.gl;
+    this.presentedAt = performance.now();
+    const display = this.display![this.front];
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, display.framebuffer);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(
+      0,
+      0,
+      display.width,
+      display.height,
+      0,
+      0,
+      display.width,
+      display.height,
+      gl.COLOR_BUFFER_BIT,
+      gl.NEAREST,
+    );
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
   }
 
@@ -720,8 +1105,9 @@ export class FractalRenderer {
    */
   drawNow(scissor?: Rect): boolean {
     const gl = this.gl;
+    if (!this.live || gl.isContextLost()) return false;
     const plan = this.plan();
-    if (!plan || gl.isContextLost()) return false;
+    if (!plan) return false;
     const width = gl.drawingBufferWidth;
     const height = gl.drawingBufferHeight;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -774,17 +1160,19 @@ export class FractalRenderer {
       'webglcontextrestored',
       this.handleContextRestored,
     );
+    if (!this.live) return;
     const gl = this.gl;
     // Free GPU objects, but leave the context itself alone: React StrictMode
     // remounts reuse the same canvas, and getContext would return a lost context.
-    if (this.fence) gl.deleteSync(this.fence);
+    for (const b of this.batches) gl.deleteSync(b.fence);
     gl.deleteProgram(this.direct.program);
     gl.deleteProgram(this.perturb.program);
+    gl.deleteProgram(this.reproject.program);
     gl.deleteBuffer(this.buffer);
     gl.deleteVertexArray(this.vao);
     gl.deleteTexture(this.paletteTex);
     gl.deleteTexture(this.orbitTex);
-    for (const t of [this.main, this.preview]) {
+    for (const t of [...(this.display ?? []), this.preview]) {
       if (t) {
         gl.deleteFramebuffer(t.framebuffer);
         gl.deleteTexture(t.texture);
@@ -793,9 +1181,16 @@ export class FractalRenderer {
   }
 }
 
+/** Export tile sides stay within these bounds. */
+const EXPORT_TILE_MIN = 32;
+const EXPORT_TILE_MAX = 512;
+/** Aim each export draw at about this long, well under GPU watchdog limits. */
+const EXPORT_DRAW_TARGET_MS = 40;
+
 /**
- * Render a view at an arbitrary resolution into a PNG. Draws in tiles so a
- * heavy render doesn't trip the GPU watchdog in one enormous draw call.
+ * Render a view at an arbitrary resolution into a PNG. Draws in tiles sized
+ * from measured draw times, so a heavy render doesn't trip the GPU watchdog
+ * (which would lose the context) in one enormous draw call.
  */
 export async function renderToBlob(
   params: RenderParams,
@@ -812,14 +1207,26 @@ export async function renderToBlob(
   try {
     renderer.setParams(params, { draw: false });
     await renderer.ready();
-    const tile = 512;
     const gl = canvas.getContext('webgl2')!;
-    for (let y = 0; y < height; y += tile) {
-      for (let x = 0; x < width; x += tile) {
-        renderer.drawNow({ x, y, width: tile, height: tile });
+    let tile = 64;
+    // Rows of tiles; the tile size adapts between rows.
+    for (let y = 0; y < height; ) {
+      const rowHeight = tile;
+      let slowest = 0;
+      for (let x = 0; x < width; x += rowHeight) {
+        const started = performance.now();
+        renderer.drawNow({ x, y, width: rowHeight, height: rowHeight });
         gl.finish();
+        slowest = Math.max(slowest, performance.now() - started);
+        if (gl.isContextLost()) throw new Error('The WebGL context was lost.');
         // Yield so the page stays responsive during big exports.
         await new Promise((r) => setTimeout(r, 0));
+      }
+      y += rowHeight;
+      if (slowest > EXPORT_DRAW_TARGET_MS) {
+        tile = Math.max(EXPORT_TILE_MIN, tile / 2);
+      } else if (slowest < EXPORT_DRAW_TARGET_MS / 4) {
+        tile = Math.min(EXPORT_TILE_MAX, tile * 2);
       }
     }
     return await new Promise<Blob>((resolve, reject) =>

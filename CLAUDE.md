@@ -10,18 +10,19 @@ Write **British English** in UI text, docs, comments and commit messages: "maths
 
 ## Commands
 
-| Command                      | What it does                                                                                                                                              |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pnpm dev`                   | Dev server (Vite)                                                                                                                                         |
-| `pnpm test`                  | Unit tests (Vitest, `src/**/*.test.ts`)                                                                                                                   |
-| `pnpm test:e2e`              | Browser tests (Playwright, `e2e/`); starts Vite on port 5199 itself                                                                                       |
-| `pnpm typecheck`             | `tsc -b`                                                                                                                                                  |
-| `pnpm lint` / `pnpm format`  | ESLint / Prettier                                                                                                                                         |
-| `pnpm check`                 | lint + typecheck + unit + e2e. **Run this before calling work done.**                                                                                     |
-| `pnpm shot <path> <out.png>` | Render an app URL to a PNG with headless Chromium, e.g. `pnpm shot "/mandelbrot?m=-0.745,0.113,0.006" shots/x.png --size 1200x800 [--element mandelbrot]` |
+| Command                      | What it does                                                                                                                                                                                                                                                      |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm dev`                   | Dev server (Vite)                                                                                                                                                                                                                                                 |
+| `pnpm test`                  | Unit tests (Vitest, `src/**/*.test.ts`)                                                                                                                                                                                                                           |
+| `pnpm test:e2e`              | Browser tests (Playwright, `e2e/`); starts Vite on port 5199 itself                                                                                                                                                                                               |
+| `pnpm typecheck`             | `tsc -b`                                                                                                                                                                                                                                                          |
+| `pnpm lint` / `pnpm format`  | ESLint / Prettier                                                                                                                                                                                                                                                 |
+| `pnpm check`                 | lint + typecheck + unit + e2e. **Run this before calling work done.**                                                                                                                                                                                             |
+| `pnpm shot <path> <out.png>` | Render an app URL to a PNG with headless Chromium, e.g. `pnpm shot "/mandelbrot?m=-0.745,0.113,0.006" shots/x.png --size 1200x800 [--element mandelbrot]`                                                                                                         |
+| `pnpm zoom-stress [path]`    | Wheel-zoom a running dev server (`BASE_URL`, default :5173) on the real GPU and report frame intervals, stale frames, reference workers and iteration limits. Flags: `--secs`, `--at x,y`, `--size`, `--angle metal\|swiftshader`. Use it after renderer changes. |
 
 - **Look at rendering changes, don't just test them.** After changing shaders, colouring, overlays or layout, run `pnpm shot` and view the PNG. `shots/` is gitignored.
-- **Agent sandbox:** Vite, Playwright and `pnpm shot` need to bind a local port. In the Claude Code sandbox, run them with the sandbox disabled, or set `sandbox.network.allowLocalBinding: true`.
+- **Agent sandbox:** Vite, Playwright, `pnpm shot` and `pnpm zoom-stress` need to bind a local port. In the Claude Code sandbox, run them with the sandbox disabled, or set `sandbox.network.allowLocalBinding: true`.
 - **pnpm version:** `node_modules` was installed with pnpm 11. If `pnpm` on PATH is older and complains about the store, use the pnpm 11 binary for `add`/`install`.
 - Node 24 runs `.ts` scripts directly (`node scripts/shot.ts`), so no tsx or ts-node is needed.
 
@@ -46,6 +47,7 @@ src/pages/       Home, Mandelbrot, Julia, Explore (side by side); panes.tsx hold
 src/app/         ExplorerShell (app bar, tabs, parameter panel), menus, help dialog
 e2e/             Playwright specs; helpers.ts has URL/pixel helpers
 scripts/shot.ts  Screenshot tool
+scripts/zoom-stress.ts  Zoom smoothness measurement on the real GPU
 ```
 
 ### Maths and rendering conventions
@@ -69,10 +71,14 @@ These are load-bearing. Breaking them makes dragging feel "off" again.
 - A reference is reused while panning, offset by `uRefOffset`. A new one is requested in the background when the centre moves more than 768 px, or when zooming needs more precision. `referenceUsable` and `plan()` in `FractalRenderer.ts` decide.
 - With `it=auto`, deep views also sample a 12×12 grid of pixel escape times on the CPU, then raise the iteration limit to resolve them (`suggestMaxIter`). Depth alone is a poor guide: Seahorse Valley at 1e-25 needs ~20,000 iterations.
 - float32 deltas drift by tens of iterations over ~10,000 iterations in chaotic filaments. That is a precision limit, not a bug. Emulate float32 on the CPU (`Math.fround`) before chasing a GPU/CPU mismatch.
-- Rendering is progressive:
-  - Tiles go into an offscreen framebuffer, after a quarter-resolution preview when a frame can't finish in one go.
-  - A GPU fence adapts the number of tiles per frame.
-  - `data-render-state="done"` is set only once the final fence signals.
+- Rendering is progressive and must never queue much GPU work. A long submission freezes the page, and on iOS the GPU watchdog then loses the context.
+  - Two full-resolution display targets hold what is on screen. When the view changes, the last picture is reprojected (`shaders/reproject.frag`, `reprojection()` in `viewport.ts`) and new tiles are drawn over it, so pans and zooms move at display rate however slow the fractal is.
+  - Tiles are sized to ~6 ms each from a throughput estimate (pixel-iterations per ms). A preview at 1/4–1/16 resolution comes first when a full frame would be slow.
+  - While the view is moving, frames carry ~1 ms of work and always present. Once it has settled (250 ms), frames carry ~24 ms and the estimate adapts to keep the oldest unfinished batch near 150 ms old. Chrome reports fences several frames late and presents wait for queued work: the reasons are in the comment on `SCHEDULES`.
+  - `data-render-state="done"` is set only once the final fence signals. The dev hook also exposes `presentedView`.
+- The device pixel ratio is capped at 2 (`MAX_DEVICE_PIXEL_RATIO`).
+- A lost WebGL context is expected (mobile GPU resets, backgrounded tabs). The renderer waits for `webglcontextrestored` and redraws. Only a real shader error reaches `onError`.
+- With `it=auto`, the limit moves in steps of 2^(1/4) (`effectiveMaxIter`), and `stableMaxIter` ignores suggestions within −20%/+25%, so the picture doesn't change as references come and go. The orbit worker sends the orbit first and the suggestion afterwards.
 - Headless tests run WebGL on SwiftShader (the CPU), so deep renders are slow there. Keep deep e2e viewports small (`test.use({ viewport })`).
 
 ### State and URLs

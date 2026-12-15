@@ -71,6 +71,29 @@ test.describe('Mandelbrot navigation', () => {
     );
   });
 
+  test('wheel events arriving faster than React renders all count', async ({
+    page,
+  }) => {
+    // A busy page can deliver several wheel events before React commits the
+    // new view. Each must zoom from the previous one, not the committed one.
+    await page.getByTestId('mandelbrot').evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      for (let i = 0; i < 4; i++) {
+        el.dispatchEvent(
+          new WheelEvent('wheel', {
+            deltaY: -100,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }
+    });
+    const view = parseView(await urlParam(page, 'm', '-0.75,0.1,0.35'));
+    expect(view.r).toBeCloseTo(0.35 / 2, 6); // 400px of scroll = 1 octave
+  });
+
   test('keyboard and buttons navigate', async ({ page }) => {
     await page.getByTestId('mandelbrot').focus();
     await page.keyboard.press('+');

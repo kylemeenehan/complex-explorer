@@ -1,6 +1,13 @@
 /**
  * Computes reference orbits off the main thread. BigFloats arrive as plain
  * {m, e} objects (structured clone drops the class) and are revived here.
+ *
+ * Replies, for each request:
+ * - `{ id, progress }` now and then while iterating;
+ * - `{ id, data, lenA, startB, lenB }`: the orbit, as soon as it is ready;
+ * - `{ id, suggestedMaxIter }` afterwards, if the request asked for sampling
+ *   (sampling pixels can take several times as long as the orbit itself, so
+ *   rendering starts without waiting for it).
  */
 import { BigFloat, type BigComplex } from '../../math/bigfloat';
 import {
@@ -23,26 +30,22 @@ const revive = (z: WireComplex): BigComplex => ({
 
 self.onmessage = (e: MessageEvent<OrbitRequestMessage>) => {
   const { id, target } = e.data;
-  const started = performance.now();
   const orbit = computeReferenceOrbit(
     { ...target, ref: revive(target.ref), c: revive(target.c) },
     (iterations) => self.postMessage({ id, progress: iterations }),
   );
-  const suggestedMaxIter =
-    target.sampleRadius !== undefined
-      ? suggestMaxIter(orbit, target.sampleRadius)
-      : null;
   const { data, lenA, startB, lenB } = orbit;
-  self.postMessage(
-    {
-      id,
-      data,
-      lenA,
-      startB,
-      lenB,
-      suggestedMaxIter,
-      ms: performance.now() - started,
-    },
-    { transfer: [data.buffer] },
-  );
+  if (target.sampleRadius === undefined) {
+    self.postMessage(
+      { id, data, lenA, startB, lenB },
+      { transfer: [data.buffer] },
+    );
+    return;
+  }
+  // Sampling needs the data after it is sent, so send a copy.
+  self.postMessage({ id, data: data.slice(), lenA, startB, lenB });
+  self.postMessage({
+    id,
+    suggestedMaxIter: suggestMaxIter(orbit, target.sampleRadius),
+  });
 };

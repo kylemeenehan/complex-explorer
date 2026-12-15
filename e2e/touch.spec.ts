@@ -65,6 +65,58 @@ test('pinch zooms about the midpoint of the fingers', async ({ page }) => {
   );
 });
 
+test('Safari gesture events during a touch pinch are ignored', async ({
+  page,
+}) => {
+  // iOS Safari fires gesturechange for touch pinches as well as pointer
+  // events. Only the pointer events may drive the view.
+  await page.goto('/mandelbrot?m=-0.5,0,1.25&orbit=0');
+  await waitForRender(page, 'mandelbrot');
+  await collapseProbe(page, 'mandelbrot');
+  const box = await paneBox(page, 'mandelbrot');
+  const mid = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const cdp = await page.context().newCDPSession(page);
+  const fingers = (half: number) => [
+    { x: mid.x - half, y: mid.y, id: 0 },
+    { x: mid.x + half, y: mid.y, id: 1 },
+  ];
+  const gesture = (type: string, scale: number) =>
+    page.getByTestId('mandelbrot').evaluate(
+      async (el, { type, scale }) => {
+        // Chromium delivers pointermove on the next frame: let it go first.
+        await new Promise((r) =>
+          requestAnimationFrame(() => requestAnimationFrame(r)),
+        );
+        const e = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(e, {
+          scale,
+          clientX: el.getBoundingClientRect().left + 10,
+          clientY: el.getBoundingClientRect().top + 10,
+        });
+        el.dispatchEvent(e);
+      },
+      { type, scale },
+    );
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: fingers(40),
+  });
+  await gesture('gesturestart', 1);
+  for (let i = 1; i <= 10; i++) {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: fingers(40 + 4 * i),
+    });
+    await gesture('gesturechange', 1 + 0.1 * i);
+  }
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchEnd',
+    touchPoints: [],
+  });
+  const view = parseView(await urlParam(page, 'm', '-0.5,0,1.25'));
+  expect(view.r).toBeCloseTo(1.25 / 2, 6);
+});
+
 test('one-finger drag pans', async ({ page }) => {
   await page.goto('/mandelbrot?m=-0.5,0,1.25&orbit=0');
   await waitForRender(page, 'mandelbrot');

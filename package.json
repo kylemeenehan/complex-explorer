@@ -14,6 +14,7 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "shot": "node scripts/shot.ts",
+    "zoom-stress": "node scripts/zoom-stress.ts",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm test:e2e",
     "prepare": "husky"
   },

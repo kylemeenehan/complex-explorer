@@ -133,6 +133,25 @@ export function zoomBy(view: View, factor: number): View {
   return { ...view, r: clampRadius(view.r.mulNumber(factor).roundRel(53)) };
 }
 
+/**
+ * Where view `to` sits within an image of view `from` (both `size` pixels).
+ * The pixel at offset (u, v) from the centre of `to` lies at offset
+ * (dx + u·scale, dy + v·scale) from the centre of `from`, in the same screen
+ * convention (y down). Works at any depth.
+ */
+export function reprojection(
+  from: View,
+  to: View,
+  size: Size,
+): { scale: number; dx: number; dy: number } {
+  const psFrom = pixelSize(from, size);
+  return {
+    scale: ratio(pixelSize(to, size), psFrom),
+    dx: ratio(to.re.sub(from.re), psFrom),
+    dy: -ratio(to.im.sub(from.im), psFrom),
+  };
+}
+
 /** Significant decimal digits needed to write the centre to sub-pixel accuracy. */
 export function centerDigits(view: View): number {
   return Math.max(6, Math.ceil(-view.r.log10()) + 6);

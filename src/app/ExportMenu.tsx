@@ -7,7 +7,7 @@ import Tooltip from '@mui/material/Tooltip';
 import DownloadIcon from '@mui/icons-material/Download';
 import { renderToBlob, type FractalKind } from '../render/FractalRenderer';
 import { effectiveMaxIter, pageKeys } from '../state/app-state';
-import { useAppState } from '../state/AppStateContext';
+import { useAppActions } from '../state/AppStateContext';
 
 const SIZES: [string, number, number][] = [
   ['1920 × 1080', 1920, 1080],
@@ -20,7 +20,7 @@ export function ExportMenu({
 }: {
   onMessage: (msg: string) => void;
 }) {
-  const { state, page } = useAppState();
+  const { getState, page } = useAppActions();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [busy, setBusy] = useState(false);
   const keys = pageKeys(page);
@@ -36,6 +36,7 @@ export function ExportMenu({
   ) => {
     setAnchor(null);
     setBusy(true);
+    const state = getState();
     const view = kind === 'mandelbrot' ? state.m : state.j;
     const s = state.settings;
     try {

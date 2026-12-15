@@ -7,6 +7,7 @@ import {
   panByPixels,
   pixelSize,
   pixelToComplex,
+  reprojection,
   zoomAt,
   zoomBy,
   type View,
@@ -88,6 +89,24 @@ describe.each([
         view.r.mulNumber(factor).toFloatExp().mant,
         12,
       );
+    }
+  });
+
+  it('reprojection maps pixels of the new view onto the old image', () => {
+    const next = zoomAt(panByPixels(view, size, 37, -12), size, 300, 700, 0.6);
+    const { scale, dx, dy } = reprojection(view, next, size);
+    expect(scale).toBeCloseTo(0.6, 9);
+    for (const [x, y] of [
+      [0, 0],
+      [300, 700],
+      [1599, 450],
+    ]) {
+      const z = pixelToComplex(next, size, x, y);
+      const old = complexToPixel(view, size, z);
+      const u = x - size.width / 2;
+      const v = y - size.height / 2;
+      expect(old.x - size.width / 2).toBeCloseTo(dx + u * scale, 4);
+      expect(old.y - size.height / 2).toBeCloseTo(dy + v * scale, 4);
     }
   });
 });

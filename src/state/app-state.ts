@@ -69,11 +69,25 @@ export const DEFAULT_STATE: AppState = {
 
 export const MAX_ITER_LIMIT = 1_000_000;
 
+/**
+ * Round an iteration count to steps of 2^(1/4) (about 19%), written with two
+ * significant figures. Automatic counts then change only now and then while
+ * zooming, not on every frame.
+ */
+export function quantiseIterations(n: number): number {
+  const stepped = 2 ** (Math.round(4 * Math.log2(Math.max(n, 1))) / 4);
+  const unit = 10 ** Math.max(0, Math.floor(Math.log10(stepped)) - 1);
+  return Math.round(stepped / unit) * unit;
+}
+
 /** Iteration budget actually used for a view. */
 export function effectiveMaxIter(settings: Settings, view: View): number {
   if (settings.maxIter !== 'auto') return settings.maxIter;
   const depth = Math.max(0, -view.r.log10());
-  return Math.round(Math.min(500 + 150 * depth + 4 * depth * depth, 200_000));
+  return Math.min(
+    quantiseIterations(500 + 150 * depth + 4 * depth * depth),
+    200_000,
+  );
 }
 
 function parseView(s: string | null): View | null {

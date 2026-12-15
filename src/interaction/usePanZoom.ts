@@ -78,6 +78,9 @@ export function usePanZoom(
       g.wheel(local(e), e.deltaY * scale, e.ctrlKey);
     };
 
+    // Safari's gesture events are only used for trackpad pinch on macOS. iOS
+    // Safari also fires them for two-finger touch pinches, which the pointer
+    // events already handle; applying both makes the view fight itself.
     let lastScale = 1;
     const onGestureStart = (e: Event) => {
       e.preventDefault();
@@ -85,6 +88,7 @@ export function usePanZoom(
     };
     const onGestureChange = (e: Event) => {
       e.preventDefault();
+      if (g.activePointers > 0) return;
       const ge = e as GestureEvent;
       g.zoomAtPoint(local(ge), lastScale / ge.scale);
       lastScale = ge.scale;

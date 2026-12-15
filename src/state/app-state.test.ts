@@ -3,6 +3,7 @@ import { makeView, viewsEqual } from '../math/viewport';
 import {
   DEFAULT_STATE,
   effectiveMaxIter,
+  quantiseIterations,
   parseState,
   serializeState,
   type AppState,
@@ -65,13 +66,31 @@ describe('URL state', () => {
     expect(q).not.toContain('pal=');
   });
 
+  it('changes auto iterations in steps, not on every zoom', () => {
+    const counts = new Set<number>();
+    for (let i = 0; i <= 20; i++) {
+      const r = 10 ** (-30 - i / 20);
+      counts.add(effectiveMaxIter(DEFAULT_STATE.settings, makeView(0, 0, r)));
+    }
+    // r from 1e-30 to 1e-31: the raw count rises by about 3%.
+    expect(counts.size).toBeLessThanOrEqual(2);
+  });
+
+  it('rounds iteration counts to readable steps', () => {
+    expect(quantiseIterations(500)).toBe(510);
+    expect(quantiseIterations(1000)).toBe(1000);
+    expect(quantiseIterations(12_900)).toBe(14_000);
+    const steps = [1000, 1200, 1400, 1700, 2000];
+    for (const n of steps) expect(quantiseIterations(n)).toBe(n);
+  });
+
   it('scales auto iterations with depth', () => {
     const shallow = effectiveMaxIter(DEFAULT_STATE.settings, makeView(0, 0, 1));
     const deep = effectiveMaxIter(
       DEFAULT_STATE.settings,
       makeView(0, 0, '1e-50'),
     );
-    expect(shallow).toBe(500);
+    expect(shallow).toBe(510);
     expect(deep).toBeGreaterThan(5000);
     expect(
       effectiveMaxIter(

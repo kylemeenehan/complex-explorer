@@ -7,7 +7,7 @@ import Menu from '@mui/material/Menu';
 import MenuItem from '@mui/material/MenuItem';
 import PlaceIcon from '@mui/icons-material/Place';
 import { pathFor, serializeState, type PageKind } from '../state/app-state';
-import { useAppState } from '../state/AppStateContext';
+import { useAppActions } from '../state/AppStateContext';
 import { PRESETS, type Preset } from '../state/presets';
 
 /** The page a preset should open on, given where we are now. */
@@ -17,14 +17,14 @@ function targetPage(preset: Preset, current: PageKind): PageKind {
 }
 
 export function PresetsMenu() {
-  const { state, page } = useAppState();
+  const { getState, page } = useAppActions();
   const navigate = useNavigate();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const groups = [...new Set(PRESETS.map((p) => p.group))];
 
   const choose = (preset: Preset) => {
     setAnchor(null);
-    const next = preset.apply(state);
+    const next = preset.apply(getState());
     const target = targetPage(preset, page);
     navigate(`${pathFor(target)}?${serializeState(next, target)}`);
   };

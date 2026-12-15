@@ -55,6 +55,9 @@ export type FractalViewProps = {
   testId: string;
 };
 
+/** How long to wait for a lost WebGL context to come back before giving up. */
+const CONTEXT_RESTORE_TIMEOUT_MS = 5000;
+
 function elementSize(el: HTMLElement): Size {
   const rect = el.getBoundingClientRect();
   return { width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
@@ -83,6 +86,7 @@ export function FractalView(props: FractalViewProps) {
   const [renderedIterations, setRenderedIterations] = useState<number | null>(
     null,
   );
+  const [contextLost, setContextLost] = useState(false);
 
   // Latest values for event handlers (which are attached once).
   const latest = useRef({ view, props });
@@ -97,6 +101,7 @@ export function FractalView(props: FractalViewProps) {
         onError: (e) => setError(e.message),
         onReferenceProgress: setReferenceProgress,
         onIterations: setRenderedIterations,
+        onContextLost: setContextLost,
       });
     } catch (e) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- one-off capability failure
@@ -107,6 +112,20 @@ export function FractalView(props: FractalViewProps) {
       rendererRef.current = null;
     };
   }, []);
+
+  // Browsers usually restore a lost context within a second or two. If not,
+  // say so rather than leave a frozen picture.
+  useEffect(() => {
+    if (!contextLost) return;
+    const t = window.setTimeout(
+      () =>
+        setError(
+          'The graphics context was lost and has not come back. Reload the page to continue.',
+        ),
+      CONTEXT_RESTORE_TIMEOUT_MS,
+    );
+    return () => window.clearTimeout(t);
+  }, [contextLost]);
 
   useEffect(() => {
     const el = containerRef.current!;
@@ -167,7 +186,12 @@ export function FractalView(props: FractalViewProps) {
   const gestures = usePanZoom(containerRef, {
     getView: () => latest.current.view,
     getSize: () => elementSize(containerRef.current!),
-    setView: (v) => latest.current.props.onViewChange(v),
+    setView: (v) => {
+      // Update now, not when React next commits: another event may arrive
+      // before then and must build on this view, or its zoom step is lost.
+      latest.current.view = v;
+      latest.current.props.onViewChange(v);
+    },
     onReset: () => latest.current.props.onReset(),
     onTap: (p) => latest.current.props.onTap?.(toComplex(p)),
     onHover: (p) => {
@@ -288,6 +312,27 @@ export function FractalView(props: FractalViewProps) {
           {isDeep(view) && ' · perturbation'}
         </div>
       </Box>
+      {contextLost && !error && (
+        <Box
+          role="status"
+          data-testid={`${testId}-context-lost`}
+          sx={{
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            transform: 'translate(-50%, -50%)',
+            px: 1.5,
+            py: 0.5,
+            borderRadius: 1,
+            bgcolor: 'rgba(0,0,0,0.7)',
+            color: '#fff',
+            font: '12px ui-monospace, Menlo, Consolas, monospace',
+            pointerEvents: 'none',
+          }}
+        >
+          The graphics processor was reset. Redrawing…
+        </Box>
+      )}
       {referenceProgress && (
         <Box
           role="status"

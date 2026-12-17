@@ -102,6 +102,9 @@ const DRAW_BUDGET_MS = 6;
  *   does best with work always queued.
  * - A fence is seen to have signalled only 3–4 frames (50–70 ms) after it
  *   was issued, however little work it covered.
+ * WebKit differs (measured in the iOS 18.5 simulator): the next frame starts
+ * only once the GPU has finished the last one's work, so queued work shows
+ * up as long frames, not as pending fences. ThroughputEstimator handles both.
  * So while the view is moving, frames carry very little work and always
  * present (the reprojected picture keeps up with the input). Once it has
  * settled, frames carry much more work, enough is kept queued to keep the
@@ -139,6 +142,8 @@ const MAX_THROUGHPUT = 1e11;
 const TARGET_LATENCY_MS = 150;
 /** A batch still pending after this long means the estimate is far too high. */
 const OVERDUE_MS = 400;
+/** The most one overdue batch cuts the estimate by (as a factor). */
+const MAX_OVERDUE_CUT = 1 / 8;
 
 const CHUNKS = { colour: colourChunk };
 
@@ -420,12 +425,22 @@ export type BatchInfo = {
 
 /**
  * Estimates GPU throughput (pixel-iterations per ms) for each shader, by
- * holding queue latency near a target. Fence status arrives a few frames
- * late, so single timings mean little, but the age of the oldest pending
- * batch is robust: it stays near the fence lag while the GPU keeps up and
- * grows when it falls behind. After each full batch the estimate grows if
- * that age is under TARGET_LATENCY_MS and shrinks if it is over. A batch
- * pending for longer than OVERDUE_MS halves the estimate at once.
+ * holding queue latency near a target. Each frame looks at the oldest batch
+ * that was outstanding at the end of the previous frame, whether or not it
+ * has finished since, and at its age.
+ * - Chrome reports fences a few frames late, so single timings mean little.
+ *   But that age is robust: it stays near the fence lag while the GPU keeps
+ *   up and grows when it falls behind.
+ * - WebKit (Safari, every iOS browser) runs the next frame only once the GPU
+ *   has finished everything queued, so every batch has finished by the next
+ *   frame. Its age then is how long the GPU took, frame time included. This
+ *   is why finished batches count: looking only at pending ones, WebKit
+ *   never shows any, and the estimate grew without bound until iOS reset the
+ *   GPU.
+ * After each full batch the estimate grows if that age is under
+ * TARGET_LATENCY_MS and shrinks if it is over. A batch older than OVERDUE_MS
+ * cuts the estimate at once: by half when it is first seen overdue (Chrome),
+ * and by more when it turns out to have taken much longer (WebKit).
  */
 export class ThroughputEstimator {
   private readonly value: Record<CostKey, number> = { ...INITIAL_THROUGHPUT };
@@ -441,15 +456,18 @@ export class ThroughputEstimator {
   }
 
   /**
-   * At the start of a frame, with the oldest batch still pending (if any)
-   * and whether the frame's schedule adapts the estimate.
+   * At the start of a frame, with the oldest batch that was outstanding at
+   * the end of the previous frame (if any, finished since or not) and
+   * whether the frame's schedule adapts the estimate.
    */
-  frame(now: number, oldestPending: BatchInfo | null, adapt: boolean) {
-    const age = oldestPending ? now - oldestPending.issuedAt : 0;
-    if (oldestPending && age > OVERDUE_MS) {
-      if (oldestPending !== this.cutFor) {
-        this.value[oldestPending.mode] /= 2;
-        this.cutFor = oldestPending;
+  frame(now: number, oldest: BatchInfo | null, adapt: boolean) {
+    const age = oldest ? now - oldest.issuedAt : 0;
+    if (oldest && age > OVERDUE_MS) {
+      if (oldest !== this.cutFor) {
+        // Half when first seen overdue; in proportion when it took longer.
+        const cut = Math.max(MAX_OVERDUE_CUT, Math.min(0.5, OVERDUE_MS / age));
+        this.value[oldest.mode] *= cut;
+        this.cutFor = oldest;
       }
       return;
     }
@@ -1084,8 +1102,11 @@ export class FractalRenderer {
     const gl = this.gl;
     if (gl.isContextLost() || !this.live) return;
 
-    // Retire finished batches and update the throughput estimate.
+    // Retire finished batches and update the throughput estimate. The
+    // estimate goes by the oldest batch outstanding before this frame, even
+    // if it has finished: in WebKit it always has (see ThroughputEstimator).
     const now = performance.now();
+    const oldest = this.batches[0] ?? null;
     while (
       this.batches.length > 0 &&
       gl.clientWaitSync(this.batches[0].fence, 0, 0) !== gl.TIMEOUT_EXPIRED
@@ -1100,7 +1121,7 @@ export class FractalRenderer {
       now - this.viewChangedAt < INTERACTION_MS
         ? SCHEDULES.interactive
         : SCHEDULES.settled;
-    this.throughput.frame(now, this.batches[0] ?? null, schedule.adapt);
+    this.throughput.frame(now, oldest, schedule.adapt);
     const width = gl.drawingBufferWidth;
     const height = gl.drawingBufferHeight;
     let moved = false;

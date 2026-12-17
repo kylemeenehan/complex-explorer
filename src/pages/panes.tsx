@@ -200,8 +200,10 @@ export function JuliaPane({ actions, title }: PaneProps) {
                   Clear
                 </Button>
               </>
-            ) : (
+            ) : settings.orbit ? (
               'Click a point to see its orbit. The orbit drawn is that of the critical point 0.'
+            ) : (
+              'Click a point to see its orbit.'
             )}
           </div>
           {page === 'julia' && (

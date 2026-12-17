@@ -39,7 +39,7 @@ describe('URL state', () => {
         offset: 0.25,
         smooth: false,
         grid: true,
-        orbit: false,
+        orbit: true,
         follow: true,
       },
     };
@@ -56,6 +56,18 @@ describe('URL state', () => {
     expect(back.settings).toEqual(state.settings);
     expect(query).toContain('m=-0.7436438870');
     expect(query).not.toContain('%2C');
+  });
+
+  it('round-trips the two-colour palettes', () => {
+    for (const palette of ['navy-white', 'black-blue'] as const) {
+      const state: AppState = {
+        ...DEFAULT_STATE,
+        settings: { ...DEFAULT_STATE.settings, palette },
+      };
+      const query = serializeState(state, 'mandelbrot');
+      expect(query).toContain(`pal=${palette}`);
+      expect(parseState(`?${query}`).settings.palette).toBe(palette);
+    }
   });
 
   it('only includes keys the page uses', () => {

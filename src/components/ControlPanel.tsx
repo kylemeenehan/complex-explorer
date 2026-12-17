@@ -16,7 +16,12 @@ import {
   MAX_RADIUS,
   type View,
 } from '../math/viewport';
-import { PALETTES, PALETTE_IDS, type PaletteId } from '../render/palettes';
+import {
+  isTwoTone,
+  PALETTES,
+  PALETTE_IDS,
+  type PaletteId,
+} from '../render/palettes';
 import {
   effectiveMaxIter,
   MAX_ITER_LIMIT,
@@ -227,6 +232,9 @@ const ColouringSection = memo(function ColouringSection({
   settings: s,
   updateSettings,
 }: SettingsProps) {
+  // Every escaping point gets the same colour, so these controls do nothing.
+  const twoTone = isTwoTone(s.palette);
+  const labelColour = twoTone ? 'text.disabled' : undefined;
   return (
     <Section title="Colouring">
       <TextField
@@ -234,6 +242,11 @@ const ColouringSection = memo(function ColouringSection({
         size="small"
         label="Palette"
         value={s.palette}
+        helperText={
+          twoTone
+            ? 'Two-colour palettes show only whether a point escaped, not how fast.'
+            : undefined
+        }
         onChange={(e) =>
           updateSettings({ palette: e.target.value as PaletteId })
         }
@@ -248,17 +261,19 @@ const ColouringSection = memo(function ColouringSection({
         control={
           <Switch
             checked={s.smooth}
+            disabled={twoTone}
             onChange={(e) => updateSettings({ smooth: e.target.checked })}
           />
         }
         label="Smooth (continuous) iteration count"
       />
       <Box sx={{ px: 1 }}>
-        <Typography variant="body2" id="density-label">
+        <Typography variant="body2" id="density-label" color={labelColour}>
           Colour density: {s.density.toFixed(2)} cycles per 64 iterations
         </Typography>
         <Slider
           aria-labelledby="density-label"
+          disabled={twoTone}
           min={-2}
           max={2}
           step={0.01}
@@ -270,11 +285,12 @@ const ColouringSection = memo(function ColouringSection({
             })
           }
         />
-        <Typography variant="body2" id="offset-label">
+        <Typography variant="body2" id="offset-label" color={labelColour}>
           Colour offset: {s.offset.toFixed(2)}
         </Typography>
         <Slider
           aria-labelledby="offset-label"
+          disabled={twoTone}
           min={0}
           max={0.99}
           step={0.01}

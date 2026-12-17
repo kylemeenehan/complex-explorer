@@ -133,24 +133,26 @@ type BlaHook = {
   __fractal: { blaInUse: boolean; setBlaEnabled(on: boolean): void };
 };
 
-/** Wait until a pane's picture uses (or doesn't use) its BLA table. */
-export async function expectBla(page: Page, pane: Pane, inUse = true) {
+/**
+ * Turn BLA on or off for a pane (dev hook) and wait for a picture drawn
+ * entirely that way. Turning it on draws again until the table is there
+ * from the first tile: a table that arrives mid-picture doesn't count.
+ */
+export async function setBla(page: Page, pane: Pane, on: boolean) {
   const canvas = page.getByTestId(`${pane}-canvas`);
   await expect
-    .poll(() =>
-      canvas.evaluate((c) => (c as unknown as BlaHook).__fractal.blaInUse),
+    .poll(
+      async () => {
+        await canvas.evaluate(
+          (c, v) => (c as unknown as BlaHook).__fractal.setBlaEnabled(v),
+          on,
+        );
+        await waitForRender(page, pane);
+        return canvas.evaluate(
+          (c) => (c as unknown as BlaHook).__fractal.blaInUse,
+        );
+      },
+      { timeout: 30_000 },
     )
-    .toBe(inUse);
-}
-
-/** Turn BLA on or off for a pane (dev hook) and wait for the new picture. */
-export async function setBla(page: Page, pane: Pane, on: boolean) {
-  await page
-    .getByTestId(`${pane}-canvas`)
-    .evaluate(
-      (c, v) => (c as unknown as BlaHook).__fractal.setBlaEnabled(v),
-      on,
-    );
-  await waitForRender(page, pane);
-  await expectBla(page, pane, on);
+    .toBe(on);
 }

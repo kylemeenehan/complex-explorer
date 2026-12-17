@@ -17,6 +17,8 @@ export type ReferenceProgress = { iterations: number; maxIter: number } | null;
  *   `bla` and `suggestedMaxIter` undefined if they were asked for. The BLA
  *   table follows through `onBla`, then the suggestion through
  *   `onSuggestion`.
+ * - If the worker fails after delivering the orbit, a table or suggestion
+ *   still to come is set to null (unavailable) instead.
  * - A new request supersedes one in progress. A synchronous BigInt loop
  *   can't be interrupted, so a busy worker is terminated and replaced; an
  *   idle one is reused.
@@ -116,8 +118,18 @@ export class ReferenceComputer {
     };
     worker.onerror = (e) => {
       console.error('Reference orbit worker failed', e.message);
+      const busy = this.busy;
+      const orbit = this.delivered;
       this.terminate();
       this.onProgress(null);
+      // Failed after delivering the orbit (building a large BLA table can
+      // run out of memory): what was still to come never will, so mark it
+      // unavailable rather than leave the renderer waiting for it.
+      if (busy && !busy.orbit && orbit) {
+        if (orbit.bla === undefined) orbit.bla = null;
+        if (orbit.suggestedMaxIter === undefined)
+          this.onSuggestion(orbit, null);
+      }
     };
     this.worker = worker;
     return worker;

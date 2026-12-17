@@ -17,7 +17,6 @@ import {
 import { buildPalette, samplePalette } from '../src/render/palettes';
 import {
   collapseProbe,
-  expectBla,
   fractionMatching,
   paneBox,
   sampleGrid,
@@ -51,7 +50,7 @@ async function expectMatchesCpu(
   await expect(page.getByTestId(`${pane}-readout`)).toContainText(
     'perturbation',
   );
-  await expectBla(page, pane);
+  await setBla(page, pane, true);
   const box = await paneBox(page, pane);
   const dpr = await page.evaluate(() => window.devicePixelRatio);
   const W = Math.round(box.width);
@@ -170,7 +169,7 @@ for (const { name, path, pane } of [
     const errors = watchErrors(page);
     await page.goto(path);
     await waitForRender(page, pane);
-    await expectBla(page, pane);
+    await setBla(page, pane, true);
     const box = await paneBox(page, pane);
     const grid = sampleGrid(box.width, box.height, 10);
     const on = await samplePixels(page, pane, grid);
@@ -203,7 +202,8 @@ test('the BLA table arrives after the orbit and before the suggestion', async ({
   // it=auto (the default) asks for a suggestion.
   await page.goto('/mandelbrot?m=0,1,1e-30&orbit=0');
   await waitForRender(page, 'mandelbrot');
-  await expectBla(page, 'mandelbrot');
+  // Retries until the table is there, so its message has arrived.
+  await setBla(page, 'mandelbrot', true);
   const order = await page.evaluate(
     () => (window as unknown as { __order: string[] }).__order,
   );

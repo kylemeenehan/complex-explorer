@@ -365,15 +365,28 @@ export function usableBla(
   const table = orbit.bla;
   if (!table) return null;
   if (params.bailout < table.bailout) return null;
-  if (orbit.kind === 'julia') return table;
+  return blaCovers(orbit, table.log2DcMax, params, size) ? table : null;
+}
+
+/**
+ * Whether a table built for |δc| up to 2^log2DcMax around `target`'s
+ * reference serves every pixel of the view (Julia tables don't depend on δc).
+ */
+export function blaCovers(
+  target: OrbitTarget,
+  log2DcMax: number,
+  params: RenderParams,
+  size: Size,
+): boolean {
+  if (target.kind === 'julia') return true;
   const ps = pixelSize(params.view, size);
   const farthestPx =
     Math.hypot(
-      ratio(params.view.re.sub(orbit.ref.re), ps),
-      ratio(params.view.im.sub(orbit.ref.im), ps),
+      ratio(params.view.re.sub(target.ref.re), ps),
+      ratio(params.view.im.sub(target.ref.im), ps),
     ) +
     Math.hypot(size.width, size.height) / 2;
-  return Math.log2(farthestPx) + ps.log2() <= table.log2DcMax ? table : null;
+  return Math.log2(farthestPx) + ps.log2() <= log2DcMax;
 }
 
 /** The largest tile side in TILE_SIZES whose estimated cost fits the budget. */
@@ -446,9 +459,20 @@ export class ThroughputEstimator {
   private readonly value: Record<CostKey, number> = { ...INITIAL_THROUGHPUT };
   private latest: BatchInfo | null = null;
   private cutFor: BatchInfo | null = null;
+  /** When the page was last shown again after being hidden. */
+  private shownAt = -Infinity;
 
   get(mode: CostKey): number {
     return this.value[mode];
+  }
+
+  /**
+   * The page has just become visible again. While it was hidden no frames
+   * ran, so batches issued before then look as old as the pause was long:
+   * they say nothing about the GPU and are ignored.
+   */
+  shown(now: number) {
+    this.shownAt = now;
   }
 
   issued(batch: BatchInfo) {
@@ -461,6 +485,7 @@ export class ThroughputEstimator {
    * whether the frame's schedule adapts the estimate.
    */
   frame(now: number, oldest: BatchInfo | null, adapt: boolean) {
+    if (oldest && oldest.issuedAt < this.shownAt) return;
     const age = oldest ? now - oldest.issuedAt : 0;
     if (oldest && age > OVERDUE_MS) {
       if (oldest !== this.cutFor) {
@@ -524,8 +549,16 @@ export class FractalRenderer {
   private orbit: ReferenceOrbit | null = null;
   private readonly references: ReferenceComputer;
   private job: Job | null = null;
-  /** What the last job drew (or is drawing), at what size. */
-  private drawn: { plan: Plan; width: number; height: number } | null = null;
+  /**
+   * What the last job drew (or is drawing), at what size, and whether every
+   * full-resolution tile was (or will be) drawn with a BLA table.
+   */
+  private drawn: {
+    plan: Plan;
+    width: number;
+    height: number;
+    allBla: boolean;
+  } | null = null;
   private dirty = false;
   /** Batches issued and not yet known to be finished, oldest first. */
   private batches: Batch[] = [];
@@ -559,6 +592,7 @@ export class FractalRenderer {
     this.gl = gl;
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    document.addEventListener('visibilitychange', this.handleVisibility);
     try {
       this.init();
     } catch (err) {
@@ -672,6 +706,12 @@ export class FractalRenderer {
     this.onContextLost(true);
   };
 
+  private handleVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      this.throughput.shown(performance.now());
+    }
+  };
+
   private handleContextRestored = () => {
     try {
       this.init();
@@ -736,10 +776,13 @@ export class FractalRenderer {
     this.invalidate();
   }
 
-  /** Whether the picture on screen (or being drawn) uses BLA. For tests. */
+  /**
+   * Whether the picture on screen (or being drawn) is drawn entirely with
+   * BLA. A table that arrives after some tiles were drawn speeds up the rest
+   * but doesn't count; setBlaEnabled(true) draws the picture again. For tests.
+   */
   get blaInUse(): boolean {
-    const plan = this.drawn?.plan;
-    return plan?.mode === 'perturb' && plan.bla !== null;
+    return this.drawn?.allBla ?? false;
   }
 
   /** Resolves once the current params can be drawn (a reference orbit is ready if needed). */
@@ -840,9 +883,14 @@ export class FractalRenderer {
     };
     const pending = this.references.pending;
     // A request in progress is left to finish if it will be able to draw
-    // this view: restarting it on every move could mean it never finishes.
+    // this view, with BLA: restarting it on every move could mean it never
+    // finishes, but one whose table won't cover the view (zooming out)
+    // would arrive only to be replaced.
     const pendingOk =
-      pending !== null && referenceUsable(pending, params, size);
+      pending !== null &&
+      referenceUsable(pending, params, size) &&
+      (pending.blaLog2DcMax === undefined ||
+        blaCovers(pending, pending.blaLog2DcMax, params, size));
     const orbit = this.orbit;
     const usable = orbit !== null && referenceUsable(orbit, params, size);
     const bla = usable ? usableBla(orbit, params, size) : null;
@@ -851,8 +899,9 @@ export class FractalRenderer {
       offsetPixels(orbit, params, size) < REFRESH_REF_OFFSET_PX &&
       orbit.bits >= bitsForRadius(params.view.r, 16) &&
       // A table that no longer serves the view (zoomed out, or a lower
-      // bailout) calls for a new one, unless it is still being built.
-      (orbit.bla === undefined || bla !== null);
+      // bailout) calls for a new one. No table yet (still being built) or
+      // none at all (its worker failed: a new one would fail too) doesn't.
+      (!orbit.bla || bla !== null);
     if (!fresh && !pendingOk) {
       this.references.request(referenceTargetFor(params, size));
     }
@@ -1157,11 +1206,14 @@ export class FractalRenderer {
       ) {
         // Nothing new to see: finish the job in progress (if any) with the
         // new plan, which may draw faster.
+        const full = this.job?.passes[this.job.passes.length - 1];
+        const started = !full || full.next > 0;
+        drawn.allBla = (drawn.allBla || !started) && costKey(plan) === 'bla';
         if (this.job) this.job.plan = plan;
         drawn.plan = plan;
       } else {
         this.job = this.makeJob(plan, width, height);
-        this.drawn = { plan, width, height };
+        this.drawn = { plan, width, height, allBla: costKey(plan) === 'bla' };
       }
     }
     const job = this.job;
@@ -1354,6 +1406,7 @@ export class FractalRenderer {
     cancelAnimationFrame(this.frame);
     this.resizeObserver?.disconnect();
     this.references.dispose();
+    document.removeEventListener('visibilitychange', this.handleVisibility);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener(
       'webglcontextrestored',

@@ -120,6 +120,23 @@ describe('ThroughputEstimator', () => {
     expect(t.get('perturb')).toBeCloseTo(start * 0.4 * 0.125);
   });
 
+  it('ignores batches issued before the page was hidden', () => {
+    // A background tab runs no frames: on return, a batch issued before
+    // looks 30 s old, but that says nothing about the GPU.
+    const t = new ThroughputEstimator();
+    const start = t.get('perturb');
+    const before = batch(0);
+    t.issued(before);
+    t.shown(30_000);
+    t.frame(30_016, before, true);
+    expect(t.get('perturb')).toBe(start);
+    // Batches issued since count again.
+    const after = batch(30_016);
+    t.issued(after);
+    t.frame(30_100, after, true);
+    expect(t.get('perturb')).toBeCloseTo(start * 1.1);
+  });
+
   /**
    * Closed loop: each frame issues one full settled batch (24 ms at the
    * current estimate) to a GPU of the given true throughput, and the

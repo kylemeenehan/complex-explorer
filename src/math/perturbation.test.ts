@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { BigFloat, bigComplex, type BigComplex } from './bigfloat';
-import { escapeTime } from './iterate';
-import { perturbedEscape, suggestMaxIter } from './perturbation';
+import { escapeTime, smoothIterations, type Complex } from './iterate';
+import { buildBlaTable } from './bla';
+import {
+  perturbedEscape,
+  suggestMaxIter,
+  type PerturbOptions,
+} from './perturbation';
 import {
   bitsForRadius,
   computeReferenceOrbit,
@@ -84,10 +89,25 @@ describe('reference orbits', () => {
 });
 
 describe('perturbation matches brute-force arbitrary precision', () => {
-  const cases = [
+  type Case = {
+    name: string;
+    kind: 'mandelbrot' | 'julia';
+    centre: BigComplex;
+    c: BigComplex;
+    r: string;
+    maxIter: number;
+    expectRebases: boolean;
+    /** Also check the shader's float32/FE arithmetic. */
+    float32?: boolean;
+    /** The float32 runs' agreement may be lower (chaotic filaments). */
+    float32Agree?: number;
+    /** BLA should skip iterations here (default true). */
+    expectSkips?: boolean;
+  };
+  const cases: Case[] = [
     {
       name: 'Mandelbrot, Seahorse Valley at r = 1e-20 (beyond float64)',
-      kind: 'mandelbrot' as const,
+      kind: 'mandelbrot',
       centre: bigComplex(
         '-0.743643887037158704752191506114774',
         '0.131825904205311970493132056385139',
@@ -96,10 +116,11 @@ describe('perturbation matches brute-force arbitrary precision', () => {
       r: '1e-20',
       maxIter: 3000,
       expectRebases: true,
+      float32: true,
     },
     {
       name: 'Mandelbrot, near a mini-brot on the antenna at r = 1e-12',
-      kind: 'mandelbrot' as const,
+      kind: 'mandelbrot',
       centre: bigComplex(
         '-1.7548776662466927600495',
         '0.0000000000000000000001',
@@ -108,10 +129,14 @@ describe('perturbation matches brute-force arbitrary precision', () => {
       r: '1e-12',
       maxIter: 3000,
       expectRebases: true,
+      float32: true,
+      // Z passes near 0 every 3 iterations (a period-3 mini-brot), so no
+      // step of 2^BLA_MIN_LEVEL = 8 iterations is ever valid.
+      expectSkips: false,
     },
     {
       name: 'Julia, rabbit at r = 1e-18',
-      kind: 'julia' as const,
+      kind: 'julia',
       centre: bigComplex(
         '0.3966666666666666666666666',
         '0.1033333333333333333333',
@@ -120,6 +145,41 @@ describe('perturbation matches brute-force arbitrary precision', () => {
       r: '1e-18',
       maxIter: 2000,
       expectRebases: false,
+      float32: true,
+    },
+    {
+      // The reference (just off the dendrite) escapes before most pixels,
+      // which then rebase onto orbit B and use its table.
+      name: 'Julia, c = i, just off the dendrite at r = 1e-17 (rebases onto orbit B)',
+      kind: 'julia',
+      centre: bigComplex('0.000000000000000003', '1.000000000000000002'),
+      c: bigComplex(0, 1),
+      r: '1e-17',
+      maxIter: 2000,
+      expectRebases: true,
+      float32: true,
+    },
+    {
+      // δ starts far below 2^-60, so the float32 run uses FE deltas (and
+      // FE BLA steps) before switching to float32.
+      name: 'Mandelbrot, Misiurewicz point i at r = 1e-60 (FE deltas)',
+      kind: 'mandelbrot',
+      centre: bigComplex(0, 1),
+      c: ZERO,
+      r: '1e-60',
+      maxIter: 3000,
+      expectRebases: false,
+      float32: true,
+    },
+    {
+      name: 'Julia, c = i around z = i at r = 1e-100 (FE deltas)',
+      kind: 'julia',
+      centre: bigComplex(0, 1),
+      c: bigComplex(0, 1),
+      r: '1e-100',
+      maxIter: 3000,
+      expectRebases: false,
+      float32: true,
     },
   ];
 
@@ -135,30 +195,57 @@ describe('perturbation matches brute-force arbitrary precision', () => {
         bailout: 2,
         bits,
       });
-      let agree = 0;
-      let total = 0;
-      let rebases = 0;
+      const rr = r.toNumber();
+      // Pixels up to the corners, plus the margin a renderer would allow.
+      const bla = buildBlaTable(orbit, Math.log2(4 * rr));
+      const deltas: Complex[] = [];
+      const truths: { n: number; escaped: boolean }[] = [];
       for (let i = -3; i <= 3; i++) {
         for (let j = -3; j <= 3; j++) {
-          const d = { re: (i / 3) * r.toNumber(), im: (j / 3) * r.toNumber() };
-          const p = perturbedEscape(orbit, d, tc.maxIter, 2);
-          rebases += p.rebases;
+          const d = { re: (i / 3) * rr, im: (j / 3) * rr };
+          deltas.push(d);
           const point = {
             re: tc.centre.re.add(BigFloat.fromNumber(d.re)),
             im: tc.centre.im.add(BigFloat.fromNumber(d.im)),
           };
-          const truth =
+          truths.push(
             tc.kind === 'mandelbrot'
               ? bruteForce(ZERO, point, tc.maxIter, bits)
-              : bruteForce(point, tc.c, tc.maxIter, bits);
-          total++;
-          if (truth.escaped === p.escaped && Math.abs(truth.n - p.n) <= 1)
-            agree++;
+              : bruteForce(point, tc.c, tc.maxIter, bits),
+          );
         }
       }
-      expect(agree / total).toBeGreaterThanOrEqual(0.95);
-      // Where the reference escapes early, the rebasing path must be exercised.
-      if (tc.expectRebases) expect(rebases).toBeGreaterThan(0);
+      const variants: { label: string; options: PerturbOptions }[] = [
+        { label: 'float64', options: {} },
+        { label: 'float64 + BLA', options: { bla } },
+      ];
+      if (tc.float32) {
+        variants.push(
+          { label: 'float32', options: { arith: 'float32' } },
+          { label: 'float32 + BLA', options: { arith: 'float32', bla } },
+        );
+      }
+      for (const { label, options } of variants) {
+        let agree = 0;
+        let rebases = 0;
+        let skipped = 0;
+        deltas.forEach((d, k) => {
+          const p = perturbedEscape(orbit, d, tc.maxIter, 2, options);
+          rebases += p.rebases;
+          skipped += p.skipped;
+          const truth = truths[k];
+          if (truth.escaped === p.escaped && Math.abs(truth.n - p.n) <= 1)
+            agree++;
+        });
+        const need = label.startsWith('float32')
+          ? (tc.float32Agree ?? 0.95)
+          : 0.95;
+        expect(agree / deltas.length, label).toBeGreaterThanOrEqual(need);
+        // Where the reference escapes early, the rebasing path must be exercised.
+        if (tc.expectRebases) expect(rebases, label).toBeGreaterThan(0);
+        if (options.bla && tc.expectSkips !== false)
+          expect(skipped, label).toBeGreaterThan(0);
+      }
     });
   }
 
@@ -209,6 +296,54 @@ describe('suggestMaxIter', () => {
     // Pixels here escape after ~16,000 iterations.
     expect(n).toBeGreaterThan(16100);
     expect(n).toBeLessThan(40000);
+    // With BLA: about the same suggestion.
+    const bla = buildBlaTable(orbit, Math.log2(4e-25));
+    const nBla = suggestMaxIter(orbit, 1e-25, bla)!;
+    expect(Math.abs(nBla - n) / n).toBeLessThan(0.05);
+  });
+
+  it('skips most iterations with BLA in Seahorse Valley at 1e-25, with the same picture', () => {
+    const ref = bigComplex(
+      '-0.743643887037158704752191506114774',
+      '0.131825904205311970493132056385139',
+    );
+    const orbit = computeReferenceOrbit({
+      kind: 'mandelbrot',
+      ref,
+      c: ZERO,
+      maxIter: 25000,
+      bailout: 2,
+      bits: 200,
+    });
+    const bla = buildBlaTable(orbit, Math.log2(4e-25));
+    let total = 0;
+    let skipped = 0;
+    let close = 0;
+    let count = 0;
+    for (let i = 0; i < 12; i++) {
+      for (let j = 0; j < 12; j++) {
+        const d = {
+          re: ((2 * i + 1) / 12 - 1) * 1e-25,
+          im: ((2 * j + 1) / 12 - 1) * 1e-25,
+        };
+        const plain = perturbedEscape(orbit, d, 25000, 256);
+        const fast = perturbedEscape(orbit, d, 25000, 256, { bla });
+        total += fast.n;
+        skipped += fast.skipped;
+        count++;
+        if (
+          plain.escaped === fast.escaped &&
+          Math.abs(smoothIterations(plain, 256) - smoothIterations(fast, 256)) <
+            0.5
+        )
+          close++;
+      }
+    }
+    // Measured: 93% skipped, and 134/144 the same colour. (Without BLA,
+    // float32 deltas, as on the GPU, give the same colour as float64 for
+    // only 125/144 here: chaotic filaments amplify any rounding.)
+    expect(skipped / total).toBeGreaterThan(0.9);
+    expect(close / count).toBeGreaterThan(0.9);
   });
 
   it('returns null when nothing escapes', () => {

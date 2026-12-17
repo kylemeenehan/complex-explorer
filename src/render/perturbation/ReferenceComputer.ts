@@ -1,4 +1,5 @@
 import type { BigComplex } from '../../math/bigfloat';
+import type { BlaTable } from '../../math/bla';
 import type { OrbitTarget, ReferenceOrbit } from '../../math/reference-orbit';
 import type { OrbitRequestMessage } from './orbit.worker';
 
@@ -13,8 +14,11 @@ export type ReferenceProgress = { iterations: number; maxIter: number } | null;
  * Runs reference-orbit computations in a Web Worker, one at a time.
  *
  * - The orbit is delivered as soon as it is ready (`onResult`), with
- *   `suggestedMaxIter` undefined if a suggestion was asked for; the
- *   suggestion follows through `onSuggestion`.
+ *   `bla` and `suggestedMaxIter` undefined if they were asked for. The BLA
+ *   table follows through `onBla`, then the suggestion through
+ *   `onSuggestion`.
+ * - If the worker fails after delivering the orbit, a table or suggestion
+ *   still to come is set to null (unavailable) instead.
  * - A new request supersedes one in progress. A synchronous BigInt loop
  *   can't be interrupted, so a busy worker is terminated and replaced; an
  *   idle one is reused.
@@ -22,15 +26,23 @@ export type ReferenceProgress = { iterations: number; maxIter: number } | null;
 export class ReferenceComputer {
   private worker: Worker | null = null;
   private nextId = 1;
-  /** The request being worked on (orbit or suggestion), if any. */
-  private busy: { id: number; target: OrbitTarget; orbit: boolean } | null =
-    null;
+  /**
+   * The request being worked on, if any: `orbit` while the orbit itself is
+   * being computed, then the number of messages still to come after it.
+   */
+  private busy: {
+    id: number;
+    target: OrbitTarget;
+    orbit: boolean;
+    rest: number;
+  } | null = null;
   private readonly onResult: (orbit: ReferenceOrbit) => void;
   private readonly onProgress: (p: ReferenceProgress) => void;
   private readonly onSuggestion: (
     orbit: ReferenceOrbit,
     suggestedMaxIter: number | null,
   ) => void;
+  private readonly onBla: (orbit: ReferenceOrbit, table: BlaTable) => void;
   private delivered: ReferenceOrbit | null = null;
 
   constructor(
@@ -40,10 +52,12 @@ export class ReferenceComputer {
       orbit: ReferenceOrbit,
       suggestedMaxIter: number | null,
     ) => void = () => {},
+    onBla: (orbit: ReferenceOrbit, table: BlaTable) => void = () => {},
   ) {
     this.onResult = onResult;
     this.onProgress = onProgress;
     this.onSuggestion = onSuggestion;
+    this.onBla = onBla;
   }
 
   /** The target whose orbit is still being computed, if any. */
@@ -55,7 +69,7 @@ export class ReferenceComputer {
     if (this.busy) this.terminate();
     const worker = this.worker ?? this.spawn();
     const id = this.nextId++;
-    this.busy = { id, target, orbit: true };
+    this.busy = { id, target, orbit: true, rest: 0 };
     const message: OrbitRequestMessage = {
       id,
       target: { ...target, ref: wire(target.ref), c: wire(target.c) },
@@ -78,7 +92,9 @@ export class ReferenceComputer {
         });
       } else if ('data' in e.data) {
         const sampling = busy.target.sampleRadius !== undefined;
-        this.busy = sampling ? { ...busy, orbit: false } : null;
+        const bla = busy.target.blaLog2DcMax !== undefined;
+        const rest = (sampling ? 1 : 0) + (bla ? 1 : 0);
+        this.busy = rest > 0 ? { ...busy, orbit: false, rest } : null;
         this.onProgress(null);
         this.delivered = {
           ...busy.target,
@@ -87,10 +103,14 @@ export class ReferenceComputer {
           startB: e.data.startB,
           lenB: e.data.lenB,
           suggestedMaxIter: sampling ? undefined : null,
+          bla: bla ? undefined : null,
         };
         this.onResult(this.delivered);
+      } else if ('bla' in e.data) {
+        this.finishOne(busy);
+        if (this.delivered) this.onBla(this.delivered, e.data.bla);
       } else if ('suggestedMaxIter' in e.data) {
-        this.busy = null;
+        this.finishOne(busy);
         if (this.delivered) {
           this.onSuggestion(this.delivered, e.data.suggestedMaxIter);
         }
@@ -98,11 +118,26 @@ export class ReferenceComputer {
     };
     worker.onerror = (e) => {
       console.error('Reference orbit worker failed', e.message);
+      const busy = this.busy;
+      const orbit = this.delivered;
       this.terminate();
       this.onProgress(null);
+      // Failed after delivering the orbit (building a large BLA table can
+      // run out of memory): what was still to come never will, so mark it
+      // unavailable rather than leave the renderer waiting for it.
+      if (busy && !busy.orbit && orbit) {
+        if (orbit.bla === undefined) orbit.bla = null;
+        if (orbit.suggestedMaxIter === undefined)
+          this.onSuggestion(orbit, null);
+      }
     };
     this.worker = worker;
     return worker;
+  }
+
+  /** One of the messages after the orbit arrived. */
+  private finishOne(busy: NonNullable<ReferenceComputer['busy']>) {
+    this.busy = busy.rest > 1 ? { ...busy, rest: busy.rest - 1 } : null;
   }
 
   private terminate() {

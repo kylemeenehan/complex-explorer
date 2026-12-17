@@ -5,15 +5,18 @@
  * Replies, for each request:
  * - `{ id, progress }` now and then while iterating;
  * - `{ id, data, lenA, startB, lenB }`: the orbit, as soon as it is ready;
- * - `{ id, suggestedMaxIter }` afterwards, if the request asked for sampling
+ * - `{ id, bla }` next, if the request asked for a BLA table (rendering
+ *   starts without it, and speeds up once it arrives);
+ * - `{ id, suggestedMaxIter }` last, if the request asked for sampling
  *   (sampling pixels can take several times as long as the orbit itself, so
- *   rendering starts without waiting for it).
+ *   rendering starts without waiting for it). Sampling uses the BLA table.
  */
 import { BigFloat, type BigComplex } from '../../math/bigfloat';
 import {
   computeReferenceOrbit,
   type OrbitTarget,
 } from '../../math/reference-orbit';
+import { buildBlaTable, type BlaTable } from '../../math/bla';
 import { suggestMaxIter } from '../../math/perturbation';
 
 type Wire = { m: bigint; e: number };
@@ -35,17 +38,29 @@ self.onmessage = (e: MessageEvent<OrbitRequestMessage>) => {
     (iterations) => self.postMessage({ id, progress: iterations }),
   );
   const { data, lenA, startB, lenB } = orbit;
-  if (target.sampleRadius === undefined) {
+  const wantBla = target.blaLog2DcMax !== undefined;
+  const sampling = target.sampleRadius !== undefined;
+  if (!wantBla && !sampling) {
     self.postMessage(
       { id, data, lenA, startB, lenB },
       { transfer: [data.buffer] },
     );
     return;
   }
-  // Sampling needs the data after it is sent, so send a copy.
+  // The table and sampling need the data after it is sent, so send a copy.
   self.postMessage({ id, data: data.slice(), lenA, startB, lenB });
+  let bla: BlaTable | null = null;
+  if (wantBla) {
+    bla = buildBlaTable(orbit, target.blaLog2DcMax!);
+    if (sampling) {
+      self.postMessage({ id, bla: { ...bla, data: bla.data.slice() } });
+    } else {
+      self.postMessage({ id, bla }, { transfer: [bla.data.buffer] });
+      return;
+    }
+  }
   self.postMessage({
     id,
-    suggestedMaxIter: suggestMaxIter(orbit, target.sampleRadius),
+    suggestedMaxIter: suggestMaxIter(orbit, target.sampleRadius!, bla),
   });
 };

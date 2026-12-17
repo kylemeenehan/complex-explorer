@@ -1,11 +1,14 @@
 /**
  * Deep zoom: the GPU perturbation renderer against the CPU mirror
  * (src/math/perturbation.ts), which is itself tested against brute-force
- * arbitrary precision. Small viewports keep SwiftShader (CPU WebGL) fast.
+ * arbitrary precision. The GPU uses BLA tables (src/math/bla.ts), and so
+ * does the mirror here, in the shader's float32 arithmetic. Small viewports
+ * keep SwiftShader (CPU WebGL) fast.
  */
 import { expect, test, type Page } from '@playwright/test';
 import { BigFloat, bigComplex, type BigComplex } from '../src/math/bigfloat';
 import { smoothIterations } from '../src/math/iterate';
+import { blaLog2DcMax, buildBlaTable } from '../src/math/bla';
 import { perturbedEscape } from '../src/math/perturbation';
 import {
   bitsForRadius,
@@ -18,6 +21,7 @@ import {
   paneBox,
   sampleGrid,
   samplePixels,
+  setBla,
   urlParam,
   waitForRender,
   watchErrors,
@@ -46,7 +50,9 @@ async function expectMatchesCpu(
   await expect(page.getByTestId(`${pane}-readout`)).toContainText(
     'perturbation',
   );
+  await setBla(page, pane, true);
   const box = await paneBox(page, pane);
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
   const W = Math.round(box.width);
   const H = Math.round(box.height);
   const r = BigFloat.from(opts.r);
@@ -59,6 +65,11 @@ async function expectMatchesCpu(
     bailout: BAILOUT,
     bits: bitsForRadius(r, 32),
   });
+  // The table the renderer builds for this view (see referenceTargetFor).
+  const bla = buildBlaTable(
+    orbit,
+    blaLog2DcMax(r.log2(), { width: W * dpr, height: H * dpr }, 768),
+  );
   const palette = buildPalette('ultra');
   const points: { x: number; y: number }[] = [];
   for (let i = 0; i < 8; i++) {
@@ -74,6 +85,7 @@ async function expectMatchesCpu(
       { re: (x + 0.5 - W / 2) * ps, im: (H / 2 - y - 0.5) * ps },
       ITER,
       BAILOUT,
+      { bla, arith: 'float32' },
     );
     if (!res.escaped) return [0, 0, 0] as [number, number, number];
     return samplePalette(palette, smoothIterations(res, BAILOUT) / 64);
@@ -139,6 +151,63 @@ test('Julia set for c = i at 1e-40 around z = i matches the CPU', async ({
     c: bigComplex(0, 1),
     r: '1e-40',
   });
+});
+
+for (const { name, path, pane } of [
+  {
+    name: 'Mandelbrot at 1e-60 around i',
+    path: `/mandelbrot?m=0,1,1e-60&it=${DEFAULT_ITER}&orbit=0`,
+    pane: 'mandelbrot' as const,
+  },
+  {
+    name: 'Julia set for c = i at 1e-40',
+    path: `/julia?j=0,1,1e-40&c=0,1&it=${DEFAULT_ITER}&orbit=0`,
+    pane: 'julia' as const,
+  },
+]) {
+  test(`${name}: BLA on and off draw the same picture`, async ({ page }) => {
+    const errors = watchErrors(page);
+    await page.goto(path);
+    await waitForRender(page, pane);
+    await setBla(page, pane, true);
+    const box = await paneBox(page, pane);
+    const grid = sampleGrid(box.width, box.height, 10);
+    const on = await samplePixels(page, pane, grid);
+    await setBla(page, pane, false);
+    const off = await samplePixels(page, pane, grid);
+    expect(fractionMatching(on, off, 8)).toBeGreaterThan(0.95);
+    expect(new Set(on.map((p) => p.join())).size).toBeGreaterThan(8);
+    expect(errors).toEqual([]);
+  });
+}
+
+test('the BLA table arrives after the orbit and before the suggestion', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const order: string[] = [];
+    (window as unknown as { __order: string[] }).__order = order;
+    const Base = window.Worker;
+    window.Worker = class extends Base {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.addEventListener('message', (e: MessageEvent) => {
+          for (const kind of ['data', 'bla', 'suggestedMaxIter']) {
+            if (kind in e.data) order.push(kind);
+          }
+        });
+      }
+    };
+  });
+  // it=auto (the default) asks for a suggestion.
+  await page.goto('/mandelbrot?m=0,1,1e-30&orbit=0');
+  await waitForRender(page, 'mandelbrot');
+  // Retries until the table is there, so its message has arrived.
+  await setBla(page, 'mandelbrot', true);
+  const order = await page.evaluate(
+    () => (window as unknown as { __order: string[] }).__order,
+  );
+  expect(order.slice(0, 3)).toEqual(['data', 'bla', 'suggestedMaxIter']);
 });
 
 test('zooming through the perturbation threshold keeps the cursor point fixed', async ({

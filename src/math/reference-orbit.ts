@@ -21,6 +21,10 @@
  * - Julia: orbit A starts at the view centre; orbit B is the orbit of the
  *   critical point 0 under the same c.
  *
+ * Bilinear approximation (bla.ts): where δ is tiny next to Z, many steps of
+ * the recurrence are nearly linear, δ ← A δ + B δc, and are taken at once
+ * from a table built from the reference orbit.
+ *
  * Storage: each point is a normalised float-with-exponent (mantissa pair in
  * [0.5, 1) by max-abs, plus a shared binary exponent), 4 floats per point:
  * [re mantissa, im mantissa, exponent, 0]. This keeps tiny reference values
@@ -28,6 +32,7 @@
  * underflowing.
  */
 import { BigFloat, bitLength, type BigComplex } from './bigfloat';
+import type { BlaTable } from './bla';
 import type { FractalKind } from './iterate';
 
 /** Exponent stored for an exact zero (far below anything real). */
@@ -51,6 +56,11 @@ export type OrbitTarget = {
    * reference, to suggest an iteration count (see perturbation.ts).
    */
   sampleRadius?: number;
+  /**
+   * If set, also build a BLA table (see bla.ts) serving |δc| up to
+   * 2^blaLog2DcMax (ignored for Julia sets, whose tables don't depend on it).
+   */
+  blaLog2DcMax?: number;
 };
 
 export type ReferenceOrbit = OrbitTarget & {
@@ -61,6 +71,8 @@ export type ReferenceOrbit = OrbitTarget & {
   lenB: number;
   /** Iteration count that resolves the sampled pixels (when sampled). */
   suggestedMaxIter?: number | null;
+  /** Its BLA table: undefined while it is being built, null if none was asked for. */
+  bla?: BlaTable | null;
 };
 
 function toFixed(b: BigFloat, bits: number): bigint {

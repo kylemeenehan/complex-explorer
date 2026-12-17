@@ -51,8 +51,11 @@ export function HelpDialog({
           Cantor set.
         </Typography>
         <Typography variant="body2" sx={{ mb: 1.5 }}>
-          Black points did not escape |z| &gt; R within the iteration limit.
-          Every other point is coloured by how quickly its orbit escaped.
+          Points in the darkest colour (black, or navy) did not escape |z| &gt;
+          R within the iteration limit. In the multicolour palettes, every other
+          point is coloured by how quickly its orbit escaped: the bands come
+          from the algorithm, not from the set. The two-colour palettes show
+          only whether a point escaped.
         </Typography>
         <Table size="small">
           <TableBody>

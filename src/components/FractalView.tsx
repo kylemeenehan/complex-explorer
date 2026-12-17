@@ -29,6 +29,7 @@ import {
   type FractalKind,
 } from '../render/FractalRenderer';
 import type { ReferenceProgress } from '../render/perturbation/ReferenceComputer';
+import { PALETTES, paletteInterior } from '../render/palettes';
 import { effectiveMaxIter, type Settings } from '../state/app-state';
 import { usePanZoom } from '../interaction/usePanZoom';
 import { drawOverlay, MARKER_RADIUS } from './overlay';
@@ -147,7 +148,7 @@ export function FractalView(props: FractalViewProps) {
       density: settings.density,
       offset: settings.offset,
       smooth: settings.smooth,
-      interior: [0, 0, 0],
+      interior: paletteInterior(settings.palette),
     });
   }, [kind, view, c, maxIter, settings]);
 
@@ -167,13 +168,14 @@ export function FractalView(props: FractalViewProps) {
         view,
         size,
         grid: settings.grid,
+        lightBackground: PALETTES[settings.palette].lightOutside === true,
         marker,
         markerLabel,
         orbit,
       }),
     );
     return () => cancelAnimationFrame(frame);
-  }, [view, size, settings.grid, marker, markerLabel, orbit]);
+  }, [view, size, settings.grid, settings.palette, marker, markerLabel, orbit]);
 
   const toComplex = (p: { x: number; y: number }) =>
     pixelToComplex(

@@ -16,6 +16,8 @@ export type OverlayOptions = {
   view: View;
   size: Size;
   grid: boolean;
+  /** The fractal outside the set is light (e.g. white), so grid lines are dark. */
+  lightBackground: boolean;
   marker: BigComplex | null;
   markerLabel: string;
   orbit: Complex[] | null;
@@ -36,7 +38,12 @@ function formatTick(v: number, step: number): string {
   return s.replace('-', '−');
 }
 
-function drawGrid(ctx: CanvasRenderingContext2D, view: View, size: Size) {
+function drawGrid(
+  ctx: CanvasRenderingContext2D,
+  view: View,
+  size: Size,
+  lightBackground: boolean,
+) {
   if (view.r.toNumber() < GRID_MIN_RADIUS) return;
   const ps = pixelSize(view, size).toNumber();
   const cx = view.re.toNumber();
@@ -46,6 +53,9 @@ function drawGrid(ctx: CanvasRenderingContext2D, view: View, size: Size) {
   const bottom = cy - (size.height / 2) * ps;
   const top = cy + (size.height / 2) * ps;
   const step = niceStep(ps * 110);
+  const ink = lightBackground ? '0,0,0' : '255,255,255';
+  const axisColour = `rgba(${ink},0.85)`;
+  const lineColour = `rgba(${ink},0.22)`;
   const toX = (re: number) => (re - cx) / ps + size.width / 2;
   const toY = (im: number) => size.height / 2 - (im - cy) / ps;
 
@@ -60,41 +70,44 @@ function drawGrid(ctx: CanvasRenderingContext2D, view: View, size: Size) {
     const re = i * step;
     const x = Math.round(toX(re)) + 0.5;
     const isAxis = i === 0;
-    ctx.strokeStyle = isAxis
-      ? 'rgba(255,255,255,0.85)'
-      : 'rgba(255,255,255,0.22)';
+    ctx.strokeStyle = isAxis ? axisColour : lineColour;
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, size.height);
     ctx.stroke();
-    if (!isAxis) labelled(ctx, formatTick(re, step), x + 3, axisY - 3);
+    if (!isAxis) {
+      labelled(ctx, formatTick(re, step), x + 3, axisY - 3, lightBackground);
+    }
   }
   for (let i = Math.ceil(bottom / step); i * step <= top; i++) {
     const im = i * step;
     const y = Math.round(toY(im)) + 0.5;
     const isAxis = i === 0;
-    ctx.strokeStyle = isAxis
-      ? 'rgba(255,255,255,0.85)'
-      : 'rgba(255,255,255,0.22)';
+    ctx.strokeStyle = isAxis ? axisColour : lineColour;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(size.width, y);
     ctx.stroke();
-    if (!isAxis) labelled(ctx, `${formatTick(im, step)}i`, axisX + 3, y - 3);
+    if (!isAxis) {
+      const text = `${formatTick(im, step)}i`;
+      labelled(ctx, text, axisX + 3, y - 3, lightBackground);
+    }
   }
   ctx.restore();
 }
 
+/** Text with a halo: light on dark, or dark on a light background. */
 function labelled(
   ctx: CanvasRenderingContext2D,
   text: string,
   x: number,
   y: number,
+  dark = false,
 ) {
   ctx.lineWidth = 3;
-  ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.85)' : 'rgba(0,0,0,0.75)';
   ctx.strokeText(text, x, y);
-  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.fillStyle = dark ? 'rgba(0,0,0,0.9)' : 'rgba(255,255,255,0.95)';
   ctx.fillText(text, x, y);
   ctx.lineWidth = 1;
 }
@@ -191,7 +204,7 @@ export function drawOverlay(
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (o.grid) drawGrid(ctx, o.view, o.size);
+  if (o.grid) drawGrid(ctx, o.view, o.size, o.lightBackground);
   if (o.orbit) drawOrbit(ctx, o.view, o.size, o.orbit);
   if (o.marker) drawMarker(ctx, o.view, o.size, o.marker, o.markerLabel);
 }

@@ -7,6 +7,7 @@ import CardContent from '@mui/material/CardContent';
 import Container from '@mui/material/Container';
 import Typography from '@mui/material/Typography';
 import { renderToBlob, type RenderParams } from '../render/FractalRenderer';
+import { paletteInterior } from '../render/palettes';
 import { DEFAULT_STATE, effectiveMaxIter } from '../state/app-state';
 import { makeView } from '../math/viewport';
 
@@ -50,7 +51,7 @@ const base = {
   density: s.density,
   offset: s.offset,
   smooth: s.smooth,
-  interior: [0, 0, 0] as [number, number, number],
+  interior: paletteInterior(s.palette),
 };
 const M_THUMB: RenderParams = {
   ...base,

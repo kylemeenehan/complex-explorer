@@ -56,7 +56,7 @@ export const DEFAULT_SETTINGS: Settings = {
   offset: 0,
   smooth: true,
   grid: false,
-  orbit: true,
+  orbit: false,
   follow: false,
 };
 

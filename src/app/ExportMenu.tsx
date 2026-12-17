@@ -6,6 +6,7 @@ import MenuItem from '@mui/material/MenuItem';
 import Tooltip from '@mui/material/Tooltip';
 import DownloadIcon from '@mui/icons-material/Download';
 import { renderToBlob, type FractalKind } from '../render/FractalRenderer';
+import { paletteInterior } from '../render/palettes';
 import { effectiveMaxIter, pageKeys } from '../state/app-state';
 import { useAppActions } from '../state/AppStateContext';
 
@@ -51,7 +52,7 @@ export function ExportMenu({
           density: s.density,
           offset: s.offset,
           smooth: s.smooth,
-          interior: [0, 0, 0],
+          interior: paletteInterior(s.palette),
         },
         width,
         height,

@@ -2,6 +2,11 @@
  * Colour palettes. Each palette is a cyclic gradient sampled into a 256-texel
  * texture; the shader looks up fract(offset + density · ν / 64), where ν is the
  * (smooth) iteration count. So with density 1, one palette cycle = 64 iterations.
+ *
+ * Points that never escape get the palette's `interior` colour (black unless
+ * set). The two-tone palettes have a constant gradient, so they show only
+ * whether a point escaped: the bands of the other palettes come from the
+ * escape-time algorithm, not from the set itself.
  */
 
 export type PaletteId =
@@ -10,14 +15,24 @@ export type PaletteId =
   | 'fire'
   | 'ocean'
   | 'grey'
-  | 'zebra';
+  | 'zebra'
+  | 'navy-white'
+  | 'black-blue';
 
 type Stop = [position: number, hex: string];
 
-export const PALETTES: Record<
-  PaletteId,
-  { label: string; stops: Stop[] | 'hsv' }
-> = {
+type Palette = {
+  label: string;
+  stops: Stop[] | 'hsv';
+  /** Colour of points that never escape. Default black. */
+  interior?: string;
+  /** Every escaping point has the same colour: density, offset and smoothing do nothing. */
+  twoTone?: boolean;
+  /** Escaping points are light, so overlay lines must be dark. */
+  lightOutside?: boolean;
+};
+
+export const PALETTES: Record<PaletteId, Palette> = {
   classic: { label: 'Classic rainbow', stops: 'hsv' },
   ultra: {
     label: 'Ultra',
@@ -69,6 +84,25 @@ export const PALETTES: Record<
       [1, '#ffffff'],
     ],
   },
+  'navy-white': {
+    label: 'Two-colour: set navy, outside white',
+    stops: [
+      [0, '#ffffff'],
+      [1, '#ffffff'],
+    ],
+    interior: '#060645',
+    twoTone: true,
+    lightOutside: true,
+  },
+  'black-blue': {
+    label: 'Two-colour: set black, outside blue',
+    stops: [
+      [0, '#1c46c0'],
+      [1, '#1c46c0'],
+    ],
+    interior: '#000000',
+    twoTone: true,
+  },
 };
 
 export const PALETTE_IDS = Object.keys(PALETTES) as PaletteId[];
@@ -80,6 +114,19 @@ export function isPaletteId(s: string): s is PaletteId {
 function hexToRgb(hex: string): [number, number, number] {
   const n = parseInt(hex.slice(1), 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** The colour of non-escaping points, in 0–1 for the `uInterior` uniform. */
+export function paletteInterior(id: PaletteId): [number, number, number] {
+  return hexToRgb(PALETTES[id].interior ?? '#000000').map((v) => v / 255) as [
+    number,
+    number,
+    number,
+  ];
+}
+
+export function isTwoTone(id: PaletteId): boolean {
+  return PALETTES[id].twoTone === true;
 }
 
 function hsvToRgb(h: number, s: number, v: number): [number, number, number] {

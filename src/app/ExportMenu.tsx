@@ -47,6 +47,7 @@ export function ExportMenu({
           view,
           c: state.c,
           maxIter: effectiveMaxIter(s, view),
+          autoIter: s.maxIter === 'auto',
           bailout: s.bailout,
           palette: s.palette,
           density: s.density,

@@ -47,7 +47,7 @@ describe('ReferenceComputer', () => {
     vi.stubGlobal('Worker', FakeWorker);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     let orbit: ReferenceOrbit | null = null;
-    const suggestions: (number | null)[] = [];
+    const suggestions: unknown[] = [];
     const computer = new ReferenceComputer(
       (o) => (orbit = o),
       () => {},
@@ -64,6 +64,27 @@ describe('ReferenceComputer', () => {
     expect(worker.terminated).toBe(true);
     expect(orbit!.bla).toBeNull();
     expect(suggestions).toEqual([null]);
+  });
+
+  it('delivers the suggested limit and the typical one', () => {
+    vi.stubGlobal('Worker', FakeWorker);
+    const suggestions: unknown[] = [];
+    const computer = new ReferenceComputer(
+      () => {},
+      () => {},
+      (_o, s) => suggestions.push(s),
+    );
+    const bla = { data: new Float32Array(0) };
+    const play = (id: number, limit: number | null, typical: number | null) => {
+      computer.request(target);
+      const post = FakeWorker.last.onmessage!;
+      post({ data: { ...orbitMessage, id } });
+      post({ data: { id, bla } });
+      post({ data: { id, suggestedMaxIter: limit, typicalMaxIter: typical } });
+    };
+    play(1, 20000, 2800);
+    play(2, null, null);
+    expect(suggestions).toEqual([{ limit: 20000, typical: 2800 }, null]);
   });
 
   it('leaves what already arrived alone', () => {

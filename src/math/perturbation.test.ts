@@ -292,14 +292,18 @@ describe('suggestMaxIter', () => {
       bailout: 2,
       bits: 200,
     });
-    const n = suggestMaxIter(orbit, 1e-25)!;
+    const { limit: n, typical } = suggestMaxIter(orbit, 1e-25)!;
     // Pixels here escape after ~16,000 iterations.
     expect(n).toBeGreaterThan(16100);
-    expect(n).toBeLessThan(40000);
+    expect(typical).toBeGreaterThan(16100);
+    expect(typical).toBeLessThan(40000);
+    // Every sample escapes, so a high limit costs next to nothing.
+    expect(n).toBe(40000);
     // With BLA: about the same suggestion.
     const bla = buildBlaTable(orbit, Math.log2(4e-25));
-    const nBla = suggestMaxIter(orbit, 1e-25, bla)!;
-    expect(Math.abs(nBla - n) / n).toBeLessThan(0.05);
+    const withBla = suggestMaxIter(orbit, 1e-25, bla)!;
+    expect(withBla.limit).toBe(n);
+    expect(Math.abs(withBla.typical - typical) / typical).toBeLessThan(0.05);
   });
 
   it('skips most iterations with BLA in Seahorse Valley at 1e-25, with the same picture', () => {
@@ -357,4 +361,43 @@ describe('suggestMaxIter', () => {
     });
     expect(suggestMaxIter(orbit, 0.1)).toBeNull();
   });
+
+  it.each([1.2e-8, 6e-9, 3.2e-9])(
+    'resolves the shape of a small mini-brot in a view of radius %s',
+    (r) => {
+      // Period 270, so points beside it take thousands of iterations to
+      // escape. It covers 0.3–4% of these views.
+      const maxIter = 20000;
+      const orbit = computeReferenceOrbit({
+        kind: 'mandelbrot',
+        ref: bigComplex('-1.4845834148756', '-1.69386596403651e-10'),
+        c: ZERO,
+        maxIter,
+        bailout: 256,
+        bits: 160,
+      });
+      const bla = buildBlaTable(orbit, Math.log2(8 * r));
+      const { limit, typical } = suggestMaxIter(orbit, r, bla)!;
+      const inside = { all: 0, limit: 0, typical: 0 };
+      const size = 4e-9;
+      const grid = 48;
+      for (let i = 0; i < grid; i++) {
+        for (let j = 0; j < grid; j++) {
+          const d = {
+            re: ((2 * i + 1) / grid - 1) * size,
+            im: ((2 * j + 1) / grid - 1) * size,
+          };
+          const res = perturbedEscape(orbit, d, maxIter, 256, { bla });
+          const n = res.escaped ? res.n : Infinity;
+          if (n > maxIter) inside.all++;
+          if (n > limit) inside.limit++;
+          if (n > typical) inside.typical++;
+        }
+      }
+      expect(inside.all).toBeGreaterThan(50);
+      expect(inside.limit).toBeLessThan(1.1 * inside.all);
+      // What resolves 98% of the samples shows it too fat.
+      expect(inside.typical).toBeGreaterThan(1.15 * inside.all);
+    },
+  );
 });

@@ -5,6 +5,7 @@ import type { ReferenceOrbit } from '../math/reference-orbit';
 import { makeView } from '../math/viewport';
 import {
   referenceTargetFor,
+  suggestionStale,
   usableBla,
   type RenderParams,
 } from './FractalRenderer';
@@ -115,5 +116,54 @@ describe('usableBla', () => {
     const p = params();
     expect(usableBla({ ...orbitFor(p), bla: undefined }, p, SIZE)).toBeNull();
     expect(usableBla({ ...orbitFor(p), bla: null }, p, SIZE)).toBeNull();
+  });
+});
+
+describe('suggestionStale', () => {
+  const at = (r: string, overrides: Partial<RenderParams> = {}) =>
+    params({
+      view: makeView(CENTRE[0], CENTRE[1], r),
+      autoIter: true,
+      ...overrides,
+    });
+  const sampled = (p: RenderParams): ReferenceOrbit => ({
+    ...orbitFor(p),
+    suggestedMaxIter: 20000,
+    typicalMaxIter: 17000,
+  });
+
+  it('asks to sample again once the view is over twice as small or large', () => {
+    const orbit = sampled(at('1e-25'));
+    expect(suggestionStale(orbit, at('1e-25'))).toBe(false);
+    expect(suggestionStale(orbit, at('6e-26'))).toBe(false);
+    expect(suggestionStale(orbit, at('1.9e-25'))).toBe(false);
+    expect(suggestionStale(orbit, at('4e-26'))).toBe(true);
+    expect(suggestionStale(orbit, at('3e-25'))).toBe(true);
+    // Also when there was nothing to suggest (an all-interior view).
+    const interior = { ...orbit, suggestedMaxIter: null };
+    expect(suggestionStale(interior, at('4e-26'))).toBe(true);
+  });
+
+  it('waits for a suggestion still being computed', () => {
+    const orbit = { ...sampled(at('1e-25')), suggestedMaxIter: undefined };
+    expect(suggestionStale(orbit, at('1e-27'))).toBe(false);
+  });
+
+  it('matters only with an automatic limit', () => {
+    const fixed = { autoIter: false };
+    const orbit = sampled(at('1e-25'));
+    expect(suggestionStale(orbit, at('1e-27', fixed))).toBe(false);
+    // Switching to automatic: the reference was never sampled.
+    const unsampled = {
+      ...orbitFor(at('1e-25', fixed)),
+      suggestedMaxIter: null,
+    };
+    expect(suggestionStale(unsampled, at('1e-25'))).toBe(true);
+  });
+
+  it('does not ask again and again where the radius underflows', () => {
+    const orbit = { ...sampled(at('1e-400')), suggestedMaxIter: null };
+    expect(orbit.sampleRadius).toBe(0);
+    expect(suggestionStale(orbit, at('1e-420'))).toBe(false);
   });
 });

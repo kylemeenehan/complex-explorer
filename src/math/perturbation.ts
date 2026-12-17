@@ -361,16 +361,39 @@ function perturbedEscape32(
 }
 
 /**
+ * How many iterations per pixel, averaged over the view, a suggested limit may
+ * spend on pixels that never escape (see suggestMaxIter).
+ */
+const INSIDE_BUDGET = 2000;
+
+export type IterationSuggestion = {
+  /** The iteration limit to use. */
+  limit: number;
+  /**
+   * A limit that resolves nearly all escaping samples. Pixels seldom run past
+   * it, however high `limit` is, so it is what the cost of a render goes by.
+   */
+  typical: number;
+};
+
+/**
  * Suggest an iteration limit for a view by computing escape times of a grid
  * of sample pixels (float64 deltas, so only for half-widths above ~1e-300).
  * Returns null if no sample escaped, i.e. the view is (mostly) interior.
+ *
+ * Too low a limit shows escaping points as inside, which distorts the shape
+ * of mini-brots: near one of period p, points take many times p iterations to
+ * escape. A mini-brot that is easy to see can still cover too little of the
+ * view for the samples to show that. But a high limit costs time only on the
+ * pixels that never escape, so when those are few, the limit goes as high as
+ * INSIDE_BUDGET allows, up to the end of the reference.
  */
 export function suggestMaxIter(
   orbit: ReferenceOrbit,
   halfWidth: number,
   bla: BlaTable | null = null,
   grid = 12,
-): number | null {
+): IterationSuggestion | null {
   if (!(halfWidth > 1e-300)) return null;
   const limit = orbit.maxIter;
   const escapes: number[] = [];
@@ -392,5 +415,9 @@ export function suggestMaxIter(
   const low = escapes[0];
   // Enough to resolve the slowest escaping samples, with room for the
   // structure between them.
-  return Math.ceil(high + Math.max(1000, 0.5 * (high - low)));
+  const typical = Math.ceil(high + Math.max(1000, 0.5 * (high - low)));
+  const samples = grid * grid;
+  const inside = Math.max(samples - escapes.length, 1) / samples;
+  const affordable = Math.min(limit, Math.round(INSIDE_BUDGET / inside));
+  return { limit: Math.max(typical, affordable), typical };
 }

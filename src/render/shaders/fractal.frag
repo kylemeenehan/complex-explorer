@@ -4,8 +4,8 @@
 precision highp float;
 precision highp int;
 
-uniform vec2 uResolution;  // canvas size in device pixels
-uniform vec2 uCenter;      // view centre (float32 approximation)
+uniform vec2 uOrigin;      // where uCenter lies, in gl_FragCoord pixels
+uniform vec2 uCenter;      // anchor point (float32 approximation)
 uniform float uPixelSize;  // complex units per device pixel
 uniform int uKind;         // 0 = Mandelbrot (z₀ = 0, c = pixel), 1 = Julia (z₀ = pixel, c = uC)
 uniform vec2 uC;
@@ -26,7 +26,7 @@ bool inMainComponents(vec2 c) {
 }
 
 void main() {
-  vec2 p = uCenter + (gl_FragCoord.xy - 0.5 * uResolution) * uPixelSize;
+  vec2 p = uCenter + (gl_FragCoord.xy - uOrigin) * uPixelSize;
   vec2 z = uKind == 0 ? vec2(0.0) : p;
   vec2 c = uKind == 0 ? p : uC;
   if (uKind == 0 && inMainComponents(c)) {

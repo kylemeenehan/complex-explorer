@@ -14,14 +14,20 @@
  *   every draw call and every frame's batch to a few milliseconds, so the
  *   page and its input stay responsive and a mobile GPU never runs long
  *   enough to trip its watchdog (which loses the context).
- * - Each frame draws into an offscreen "display" image that holds exactly
- *   what is on screen. When the view changes, the previous display image is
- *   first reprojected to the new view (moved and scaled, see
- *   shaders/reproject.frag), so panning and zooming track the input at
- *   display rate even when the fractal itself takes seconds.
- * - Expensive views then get a tiled low-resolution preview, then full
- *   resolution tiles, centre first. GPU fences pace the work: the queue is
- *   held to about TARGET_LATENCY_MS, and throughput is adapted to that.
+ * - Finished pixels are kept in a tile cache (src/render/tile-cache.ts):
+ *   tiles on pixel lattices fixed in the complex plane, in texture arrays.
+ *   Every frame shows the cached tiles moved and scaled to the current view
+ *   (shaders/tiles.vert), so panning and zooming track the input at display
+ *   rate even when the fractal itself takes seconds. A pan moves tiles by
+ *   whole pixels, so they stay exact and only tiles coming into view are
+ *   drawn; tiles that scroll off stay cached until their slots are needed.
+ *   A zoom shows each tile resampled once, straight from its slot, until
+ *   tiles at the new pixel size are drawn over it.
+ * - Tiles are drawn centre first. Where nothing can be shown (a first
+ *   picture, edges revealed by zooming out, a new colouring or Julia c),
+ *   a coarse preview grid is drawn first if the full picture would be slow.
+ *   GPU fences pace the work: the queue is held to about TARGET_LATENCY_MS,
+ *   and throughput is adapted to that.
  * - While the view is moving, frames carry little work and always present;
  *   once it settles, they carry more and present only now and then (see
  *   SCHEDULES).
@@ -34,7 +40,7 @@
  * - The canvas gets `data-render-state="pending" | "done"`, so tests and the
  *   screenshot script can wait for a finished frame.
  */
-import type { BigComplex } from '../math/bigfloat';
+import type { BigComplex, BigFloat } from '../math/bigfloat';
 import { BLA_MAX_LEVELS, blaLog2DcMax, type BlaTable } from '../math/bla';
 import type { FractalKind } from '../math/iterate';
 import {
@@ -42,7 +48,15 @@ import {
   type OrbitTarget,
   type ReferenceOrbit,
 } from '../math/reference-orbit';
-import { pixelSize, ratio, reprojection, type View } from '../math/viewport';
+import {
+  latticeFor,
+  latticeOrigin,
+  latticePlacement,
+  pixelSize,
+  ratio,
+  type Lattice,
+  type View,
+} from '../math/viewport';
 import { resolveIncludes } from './glsl';
 import { buildPalette, PALETTE_SIZE, type PaletteId } from './palettes';
 import {
@@ -52,8 +66,29 @@ import {
 import vertexSource from './shaders/fullscreen.vert?raw';
 import fractalSource from './shaders/fractal.frag?raw';
 import perturbSource from './shaders/perturb.frag?raw';
-import reprojectSource from './shaders/reproject.frag?raw';
+import tilesVertexSource from './shaders/tiles.vert?raw';
+import tilesSource from './shaders/tiles.frag?raw';
 import colourChunk from './shaders/colour.glsl?raw';
+import {
+  APRON,
+  Coverage,
+  containsRect,
+  entryDone,
+  finishPart,
+  localRange,
+  neededRect,
+  PREVIEW_TILE,
+  requireRect,
+  sameStyle,
+  splitRect,
+  TILE,
+  TileStore,
+  tilesMeeting,
+  visibleTiles,
+  type EvictionRank,
+  type Grid,
+  type Style,
+} from './tile-cache';
 
 export type { FractalKind };
 
@@ -82,6 +117,11 @@ const DEEP_LOG2_RADIUS = Math.log2(2e-4);
 const MAX_REF_OFFSET_PX = 4096;
 /** Past this offset a fresh reference is requested in the background. */
 const REFRESH_REF_OFFSET_PX = 768;
+/**
+ * How far beyond the canvas (diagonally) a pixel drawn for an exact tile
+ * can lie (its apron): BLA tables must serve those pixels too.
+ */
+export const TILE_OVERHANG_PX = Math.ceil((APRON + 1) * Math.SQRT2);
 const ORBIT_TEXTURE_WIDTH = 4096;
 
 /** Device pixels per CSS pixel are capped at this (3× phones render at 2×). */
@@ -106,7 +146,7 @@ const DRAW_BUDGET_MS = 6;
  * only once the GPU has finished the last one's work, so queued work shows
  * up as long frames, not as pending fences. ThroughputEstimator handles both.
  * So while the view is moving, frames carry very little work and always
- * present (the reprojected picture keeps up with the input). Once it has
+ * present (the cached picture keeps up with the input). Once it has
  * settled, frames carry much more work, enough is kept queued to keep the
  * GPU busy, and the canvas is updated only now and then. Only the settled
  * schedule adapts the throughput estimate.
@@ -126,8 +166,26 @@ const SCHEDULES = {
 type Schedule = (typeof SCHEDULES)[keyof typeof SCHEDULES];
 /** The view counts as moving for this long after it last changed. */
 const INTERACTION_MS = 250;
-/** Resolution divisors for the preview of views that take several frames. */
-const PREVIEW_SCALES = [4, 8, 16];
+/** Resolution divisors for previews, where nothing can be shown yet. */
+const PREVIEW_SCALES = [2, 4, 8, 16];
+/** Keep about this many canvases' worth of exact tiles... */
+const CACHE_SCREENS = 3;
+/** ...but no more than this many bytes of them per canvas. */
+const MAX_CACHE_BYTES = 128 * 2 ** 20;
+/** Atlas layers are at most this many texels a side. */
+const MAX_LAYER_SIDE = 1040;
+/** Side of the cells the coverage map is kept in, in device pixels. */
+const COVERAGE_CELL = 32;
+/** Pixel sizes this close (relative) count as the same grid. */
+const SAME_PIXEL_SIZE = 2 ** -30;
+/**
+ * A grid serves views within this many of its pixels of its anchor, so that
+ * pixel offsets stay exact in float32 in the shaders.
+ */
+const MAX_GRID_OFFSET = 2 ** 20;
+/** Grids scaled by less or more than this are not shown. */
+const MIN_SHOWN_SCALE = 1 / 8;
+const MAX_SHOWN_SCALE = 32;
 /**
  * Starting guesses for throughput in pixel-iterations per millisecond, on
  * the low side so the first frames on a slow GPU are not too heavy. They
@@ -169,23 +227,10 @@ type Plan = {
   | {
       mode: 'perturb';
       orbit: ReferenceOrbit;
-      offset: { mant: [number, number]; exp: number };
       /** The orbit's BLA table, if it is ready and serves this view. */
       bla: BlaTable | null;
     }
 );
-
-/**
- * Do two plans draw the same picture (up to BLA's rounding-level error)? A
- * job in progress then carries on with the newer plan instead of starting
- * again, e.g. when a BLA table or an unchanged iteration suggestion arrives.
- */
-function samePicture(a: Plan, b: Plan): boolean {
-  if (a.mode !== b.mode || a.params !== b.params || a.maxIter !== b.maxIter) {
-    return false;
-  }
-  return a.mode === 'direct' || a.orbit === (b as typeof a).orbit;
-}
 
 function costKey(plan: Plan): CostKey {
   return plan.mode === 'perturb' && plan.bla ? 'bla' : plan.mode;
@@ -193,26 +238,68 @@ function costKey(plan: Plan): CostKey {
 
 type Rect = { x: number; y: number; width: number; height: number };
 
-/** One resolution of a job: scale 1 is the display itself, >1 a preview. */
-type Pass = {
-  scale: number;
-  width: number;
-  height: number;
-  tiles: Rect[];
-  next: number;
-};
-
-type Job = { plan: Plan; passes: Pass[]; pass: number };
-
 /** GPU work issued in one frame, with the fence that says when it is done. */
 type Batch = BatchInfo & { fence: WebGLSync };
 
-type Target = {
-  framebuffer: WebGLFramebuffer;
+/** A tile store and the texture array its slots live in. */
+type Atlas = {
+  store: TileStore;
   texture: WebGLTexture;
-  width: number;
-  height: number;
+  /** One per layer. */
+  framebuffers: WebGLFramebuffer[];
+  /** The capacity asked for (the store may have less, if memory ran out). */
+  requested: number;
 };
+
+/** A tile to draw, and the part of its slot that is needed. */
+type WorkItem = {
+  atlas: Atlas;
+  grid: Grid;
+  tx: number;
+  ty: number;
+  need: Rect;
+};
+
+/** Running totals of tiles and texels drawn (for tests). */
+export type TileStats = {
+  exactTiles: number;
+  previewTiles: number;
+  exactPixels: number;
+  previewPixels: number;
+};
+
+/** The picture style of some params (see tile-cache.ts). */
+function styleOf(p: RenderParams): Style {
+  return {
+    kind: p.kind,
+    c: p.c,
+    bailout: p.bailout,
+    palette: p.palette,
+    density: p.density,
+    offset: p.offset,
+    smooth: p.smooth,
+    interior: p.interior,
+  };
+}
+
+/** a − b as float-with-exponent with a shared exponent (as the shader takes it). */
+function feOffset(a: BigComplex, b: BigComplex) {
+  const re = a.re.sub(b.re).toFloatExp();
+  const im = a.im.sub(b.im).toFloatExp();
+  const exp = Math.max(
+    re.mant ? re.exp : -Infinity,
+    im.mant ? im.exp : -Infinity,
+  );
+  return Number.isFinite(exp)
+    ? {
+        mant: [
+          re.mant * 2 ** (re.exp - exp),
+          im.mant * 2 ** (im.exp - exp),
+        ] as [number, number],
+        exp,
+      }
+    : { mant: [0, 0] as [number, number], exp: -100000 };
+}
 
 /** The WebGL context was lost: wait for `webglcontextrestored`. */
 class ContextLostError extends Error {
@@ -297,7 +384,7 @@ export function referenceTargetFor(
     blaLog2DcMax: blaLog2DcMax(
       params.view.r.log2(),
       size,
-      REFRESH_REF_OFFSET_PX,
+      REFRESH_REF_OFFSET_PX + TILE_OVERHANG_PX,
     ),
   };
 }
@@ -364,28 +451,34 @@ export function referenceUsable(
  * The orbit's BLA table, if it is ready and safe for these params: built for
  * a bailout no larger than the pixels' (so no step jumps over an escape), and
  * for the Mandelbrot set, serving every pixel's |δc| (the view may have moved
- * or zoomed out since the table was built).
+ * or zoomed out since the table was built), including pixels up to marginPx
+ * beyond the canvas.
  */
 export function usableBla(
   orbit: ReferenceOrbit,
   params: RenderParams,
   size: Size,
+  marginPx = 0,
 ): BlaTable | null {
   const table = orbit.bla;
   if (!table) return null;
   if (params.bailout < table.bailout) return null;
-  return blaCovers(orbit, table.log2DcMax, params, size) ? table : null;
+  return blaCovers(orbit, table.log2DcMax, params, size, marginPx)
+    ? table
+    : null;
 }
 
 /**
  * Whether a table built for |δc| up to 2^log2DcMax around `target`'s
- * reference serves every pixel of the view (Julia tables don't depend on δc).
+ * reference serves every pixel of the view, and pixels up to marginPx
+ * beyond it (Julia tables don't depend on δc).
  */
 export function blaCovers(
   target: OrbitTarget,
   log2DcMax: number,
   params: RenderParams,
   size: Size,
+  marginPx = 0,
 ): boolean {
   if (target.kind === 'julia') return true;
   const ps = pixelSize(params.view, size);
@@ -394,7 +487,8 @@ export function blaCovers(
       ratio(params.view.re.sub(target.ref.re), ps),
       ratio(params.view.im.sub(target.ref.im), ps),
     ) +
-    Math.hypot(size.width, size.height) / 2;
+    Math.hypot(size.width, size.height) / 2 +
+    marginPx;
   return Math.log2(farthestPx) + ps.log2() <= log2DcMax;
 }
 
@@ -431,29 +525,6 @@ export function tileSide(
     TILE_SIZES.find((s) => s * s * costPerPixelMs <= budgetMs) ??
     TILE_SIZES[TILE_SIZES.length - 1]
   );
-}
-
-/** Split `area` into tiles of at most side × side, nearest to (cx, cy) first. */
-export function makeTiles(
-  area: Rect,
-  side: number,
-  cx = area.x + area.width / 2,
-  cy = area.y + area.height / 2,
-): Rect[] {
-  const tiles: Rect[] = [];
-  for (let y = area.y; y < area.y + area.height; y += side) {
-    for (let x = area.x; x < area.x + area.width; x += side) {
-      tiles.push({
-        x,
-        y,
-        width: Math.min(side, area.x + area.width - x),
-        height: Math.min(side, area.y + area.height - y),
-      });
-    }
-  }
-  const d = (t: Rect) =>
-    Math.hypot(t.x + t.width / 2 - cx, t.y + t.height / 2 - cy);
-  return tiles.sort((a, b) => d(a) - d(b));
 }
 
 /** What the throughput estimate needs to know about a batch of GPU work. */
@@ -559,8 +630,14 @@ export class FractalRenderer {
   private gl: WebGL2RenderingContext;
   private direct!: Program;
   private perturb!: Program;
-  private reproject!: Program;
+  private tiles!: Program;
   private vao!: WebGLVertexArrayObject;
+  /** Per-tile instance attributes for presenting (see shaders/tiles.vert). */
+  private tilesVao!: WebGLVertexArrayObject;
+  private instanceBuffer!: WebGLBuffer;
+  private instanceData = new Float32Array(0);
+  /** Atlas layers allowed (MAX_ARRAY_TEXTURE_LAYERS is at least 256). */
+  private maxLayers = 256;
   private buffer!: WebGLBuffer;
   private paletteTex!: WebGLTexture;
   private orbitTex!: WebGLTexture;
@@ -571,27 +648,44 @@ export class FractalRenderer {
   private blaEnabled = true;
   /** GL objects exist (false while the context is lost). */
   private live = false;
-  /** Two display images: `display[front]` is what is on screen. */
-  private display: [Target, Target] | null = null;
-  private front = 0;
-  /** The view shown by display[front], for reprojection. */
+  /** Exact tiles (TILE texels, one per pixel) and preview tiles. */
+  private exactAtlas: Atlas | null = null;
+  private previewAtlas: Atlas | null = null;
+  /**
+   * The grid at the view's pixel size, which tiles are drawn on (null while
+   * the view is zooming: the cached tiles are shown scaled meanwhile).
+   */
+  private exactGrid: Grid | null = null;
+  /** World pixel at the canvas's top-left corner on exactGrid. */
+  private exactOrigin = { x: 0, y: 0 };
+  /** The last exact grid: preview grids share its anchor. */
+  private baseGrid: Grid | null = null;
+  /** The preview grid being drawn on, if any. */
+  private previewGrid: Grid | null = null;
+  /** The view's radius at the last view change, to tell zooms from pans. */
+  private lastZoomRadius: BigFloat | null = null;
+  /** A zoom is in progress: check again next frame whether it has paused. */
+  private zooming = false;
+  /** What the current params draw, and the tiles to draw for it. */
+  private current: { plan: Plan; style: Style } | null = null;
+  private queue: WorkItem[] = [];
+  /** Items of `queue` before this one are drawn. */
+  private queued = 0;
+  /** Keys (grid id, tile) of the tiles in `queue`. */
+  private readonly queuedKeys = new Set<string>();
+  /** The view and canvas size last presented. */
   private shownView: View | null = null;
-  private preview: Target | null = null;
+  private shownSize = '';
+  private stats: TileStats = {
+    exactTiles: 0,
+    previewTiles: 0,
+    exactPixels: 0,
+    previewPixels: 0,
+  };
   private loadedPalette: PaletteId | null = null;
   private params: RenderParams | null = null;
   private orbit: ReferenceOrbit | null = null;
   private readonly references: ReferenceComputer;
-  private job: Job | null = null;
-  /**
-   * What the last job drew (or is drawing), at what size, and whether every
-   * full-resolution tile was (or will be) drawn with a BLA table.
-   */
-  private drawn: {
-    plan: Plan;
-    width: number;
-    height: number;
-    allBla: boolean;
-  } | null = null;
   private dirty = false;
   /** Batches issued and not yet known to be finished, oldest first. */
   private batches: Batch[] = [];
@@ -682,7 +776,11 @@ export class FractalRenderer {
     if (gl.isContextLost()) throw new ContextLostError();
     this.direct = new Program(gl, vertexSource, fractalSource);
     this.perturb = new Program(gl, vertexSource, perturbSource);
-    this.reproject = new Program(gl, vertexSource, reprojectSource);
+    this.tiles = new Program(gl, tilesVertexSource, tilesSource);
+    this.maxLayers = Math.min(
+      256,
+      gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number,
+    );
 
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
@@ -695,6 +793,19 @@ export class FractalRenderer {
     );
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    this.tilesVao = gl.createVertexArray();
+    gl.bindVertexArray(this.tilesVao);
+    this.instanceBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    // Per instance: canvas position (2 floats), slot texel and layer (3).
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 0);
+    gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 20, 8);
+    gl.vertexAttribDivisor(2, 1);
+    gl.bindVertexArray(null);
 
     this.paletteTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.paletteTex);
@@ -720,9 +831,7 @@ export class FractalRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     if (this.orbit?.bla) this.uploadBla(this.orbit.bla);
 
-    this.display = null;
-    this.shownView = null;
-    this.preview = null;
+    this.resetCache();
     this.batches = [];
     this.live = true;
   }
@@ -735,11 +844,7 @@ export class FractalRenderer {
     this.live = false;
     // Every GL object, the fences included, died with the context.
     this.batches = [];
-    this.job = null;
-    this.drawn = null;
-    this.display = null;
-    this.shownView = null;
-    this.preview = null;
+    this.resetCache();
     this.dirty = true;
     this.onContextLost(true);
   };
@@ -800,7 +905,8 @@ export class FractalRenderer {
   /**
    * Install an orbit's BLA table (normally called when the worker has built
    * it, soon after the orbit). A render in progress with that orbit switches
-   * to it for its remaining tiles, rather than starting again (samePicture).
+   * to it for its remaining tiles, rather than starting again (the table
+   * is not part of a tile's picture: see tile-cache.ts).
    */
   setBla(orbit: ReferenceOrbit, table: BlaTable) {
     if (this.disposed) return;
@@ -814,17 +920,38 @@ export class FractalRenderer {
   setBlaEnabled(on: boolean) {
     this.blaEnabled = on;
     // Draw again, so the picture really is with (or without) BLA.
-    this.drawn = null;
+    this.exactAtlas?.store.invalidate();
+    this.previewAtlas?.store.invalidate();
     this.invalidate();
   }
 
   /**
-   * Whether the picture on screen (or being drawn) is drawn entirely with
-   * BLA. A table that arrives after some tiles were drawn speeds up the rest
-   * but doesn't count; setBlaEnabled(true) draws the picture again. For tests.
+   * Whether the picture on screen is finished and drawn entirely with BLA.
+   * A table that arrives after some tiles were drawn speeds up the rest but
+   * doesn't count; setBlaEnabled(true) draws the picture again. For tests.
    */
   get blaInUse(): boolean {
-    return this.drawn?.allBla ?? false;
+    const grid = this.exactGrid;
+    const atlas = this.exactAtlas;
+    if (!grid || !atlas || !this.current) return false;
+    const size = this.drawingSize();
+    const canvas = { x: 0, y: 0, ...size };
+    const p = this.placementOf(grid, this.params!.view, size);
+    return visibleTiles(this.exactOrigin, size, TILE).every(({ tx, ty }) => {
+      const e = atlas.store.get(grid, tx, ty);
+      const need = neededRect(p, TILE, tx, ty, canvas);
+      return (
+        !need ||
+        (e !== undefined &&
+          entryDone(e, this.current!.plan.maxIter, need) &&
+          e.allBla)
+      );
+    });
+  }
+
+  /** Running totals of tiles and texels drawn. For tests. */
+  get tileStats(): TileStats {
+    return { ...this.stats };
   }
 
   /**
@@ -846,7 +973,7 @@ export class FractalRenderer {
     });
   }
 
-  /** The view currently on screen (possibly a reprojected placeholder). For tests. */
+  /** The view currently on screen (possibly still being drawn). For tests. */
   get presentedView(): View | null {
     return this.shownView;
   }
@@ -928,10 +1055,7 @@ export class FractalRenderer {
       return { mode: 'direct', params, maxIter, costIter: maxIter };
     }
 
-    const size = {
-      width: this.gl.drawingBufferWidth,
-      height: this.gl.drawingBufferHeight,
-    };
+    const size = this.drawingSize();
     const pending = this.references.pending;
     // A request in progress is left to finish if it will be able to draw
     // this view, with BLA: restarting it on every move could mean it never
@@ -941,10 +1065,18 @@ export class FractalRenderer {
       pending !== null &&
       referenceUsable(pending, params, size) &&
       (pending.blaLog2DcMax === undefined ||
-        blaCovers(pending, pending.blaLog2DcMax, params, size));
+        blaCovers(
+          pending,
+          pending.blaLog2DcMax,
+          params,
+          size,
+          TILE_OVERHANG_PX,
+        ));
     const orbit = this.orbit;
     const usable = orbit !== null && referenceUsable(orbit, params, size);
-    const bla = usable ? usableBla(orbit, params, size) : null;
+    const bla = usable
+      ? usableBla(orbit, params, size, TILE_OVERHANG_PX)
+      : null;
     const fresh =
       usable &&
       offsetPixels(orbit, params, size) < REFRESH_REF_OFFSET_PX &&
@@ -959,21 +1091,6 @@ export class FractalRenderer {
     }
     if (!usable) return null;
 
-    const re = params.view.re.sub(orbit.ref.re).toFloatExp();
-    const im = params.view.im.sub(orbit.ref.im).toFloatExp();
-    const exp = Math.max(
-      re.mant ? re.exp : -Infinity,
-      im.mant ? im.exp : -Infinity,
-    );
-    const offset = Number.isFinite(exp)
-      ? {
-          mant: [
-            re.mant * 2 ** (re.exp - exp),
-            im.mant * 2 ** (im.exp - exp),
-          ] as [number, number],
-          exp,
-        }
-      : { mant: [0, 0] as [number, number], exp: -100000 };
     let maxIter = params.maxIter;
     let costIter = maxIter;
     if (params.autoIter) {
@@ -1004,59 +1121,388 @@ export class FractalRenderer {
       maxIter,
       costIter,
       orbit,
-      offset,
       bla: this.blaEnabled ? bla : null,
     };
   }
 
-  private makeTarget(w: number, h: number, old: Target | null): Target {
+  /** The drawing buffer's size in device pixels. */
+  private drawingSize(): Size {
+    return {
+      width: this.gl.drawingBufferWidth,
+      height: this.gl.drawingBufferHeight,
+    };
+  }
+
+  /** Forget every cached tile (callers free or have lost the GL objects). */
+  private resetCache() {
+    this.exactAtlas = null;
+    this.previewAtlas = null;
+    this.exactGrid = null;
+    this.baseGrid = null;
+    this.previewGrid = null;
+    this.lastZoomRadius = null;
+    this.zooming = false;
+    this.current = null;
+    this.queue = [];
+    this.queued = 0;
+    this.queuedKeys.clear();
+    this.shownView = null;
+  }
+
+  /** Make sure both atlases exist and have room enough for the canvas. */
+  private ensureAtlases(size: Size) {
+    const maxLayers = this.maxLayers;
+    const across = (n: number) =>
+      (Math.ceil(size.width / n) + 1) * (Math.ceil(size.height / n) + 1);
+    const slotBytes = (TILE + 2 * APRON) ** 2 * 4;
+    const exact = Math.min(
+      CACHE_SCREENS * across(TILE),
+      Math.floor(MAX_CACHE_BYTES / slotBytes),
+    );
+    // Room for a canvas's worth of the finest preview: the most one queue
+    // can ask for (tiles waiting to be drawn are never evicted). Older
+    // previews give way, least recently shown first.
+    const preview = across(PREVIEW_TILE * PREVIEW_SCALES[0]);
+    let changed = false;
+    if (!this.exactAtlas || this.exactAtlas.requested < exact) {
+      this.deleteAtlas(this.exactAtlas);
+      this.exactAtlas = this.makeAtlas(TILE, exact, across(TILE), maxLayers);
+      this.exactGrid = null;
+      this.baseGrid = null;
+      changed = true;
+    }
+    if (!this.previewAtlas || this.previewAtlas.requested < preview) {
+      this.deleteAtlas(this.previewAtlas);
+      this.previewAtlas = this.makeAtlas(
+        PREVIEW_TILE,
+        preview,
+        across(PREVIEW_TILE * PREVIEW_SCALES[0]),
+        maxLayers,
+      );
+      this.previewGrid = null;
+      changed = true;
+    }
+    if (changed) {
+      this.queue = [];
+      this.queued = 0;
+      this.queuedKeys.clear();
+      this.dirty = true;
+    }
+  }
+
+  /**
+   * A texture array with room for `capacity` tiles, or fewer (down to
+   * `minimum`) if the GPU is out of memory.
+   */
+  private makeAtlas(
+    tile: number,
+    capacity: number,
+    minimum: number,
+    maxLayers: number,
+  ): Atlas {
     const gl = this.gl;
-    if (old && old.width === w && old.height === h) return old;
-    if (old) {
-      gl.deleteFramebuffer(old.framebuffer);
-      gl.deleteTexture(old.texture);
+    for (
+      let want = capacity;
+      ;
+      want = Math.max(minimum, Math.floor(want / 2))
+    ) {
+      const store = new TileStore(tile, want, MAX_LAYER_SIDE, maxLayers);
+      const texture = gl.createTexture();
+      if (!texture) throw new ContextLostError();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      // Clear old errors so that only this allocation's is seen.
+      for (let i = 0; i < 8 && gl.getError() !== gl.NO_ERROR; i++);
+      gl.texStorage3D(
+        gl.TEXTURE_2D_ARRAY,
+        1,
+        gl.RGBA8,
+        store.layerSide,
+        store.layerSide,
+        store.layers,
+      );
+      if (gl.getError() === gl.OUT_OF_MEMORY && want > minimum) {
+        gl.deleteTexture(texture);
+        continue;
+      }
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(
+        gl.TEXTURE_2D_ARRAY,
+        gl.TEXTURE_WRAP_S,
+        gl.CLAMP_TO_EDGE,
+      );
+      gl.texParameteri(
+        gl.TEXTURE_2D_ARRAY,
+        gl.TEXTURE_WRAP_T,
+        gl.CLAMP_TO_EDGE,
+      );
+      const framebuffers: WebGLFramebuffer[] = [];
+      for (let layer = 0; layer < store.layers; layer++) {
+        const fb = gl.createFramebuffer();
+        if (!fb) throw new ContextLostError();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTextureLayer(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          texture,
+          0,
+          layer,
+        );
+        framebuffers.push(fb);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { store, texture, framebuffers, requested: capacity };
     }
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const framebuffer = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    gl.framebufferTexture2D(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      texture,
-      0,
-    );
-    gl.clearColor(0, 0, 0, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return { framebuffer, texture, width: w, height: h };
   }
 
-  private ensureTargets(width: number, height: number) {
-    const old = this.display;
-    if (!old || old[0].width !== width || old[0].height !== height) {
-      // A new size: the old picture can't be reprojected.
-      this.display = [
-        this.makeTarget(width, height, old?.[0] ?? null),
-        this.makeTarget(width, height, old?.[1] ?? null),
-      ];
-      this.shownView = null;
-    }
-    this.preview = this.makeTarget(
-      Math.max(1, Math.ceil(width / PREVIEW_SCALES[0])),
-      Math.max(1, Math.ceil(height / PREVIEW_SCALES[0])),
-      this.preview,
-    );
+  private deleteAtlas(atlas: Atlas | null) {
+    if (!atlas) return;
+    for (const fb of atlas.framebuffers) this.gl.deleteFramebuffer(fb);
+    this.gl.deleteTexture(atlas.texture);
   }
 
-  /** Bind the program and set every uniform for a plan rendered at width × height. */
-  private applyPlan(plan: Plan, width: number, height: number) {
+  /**
+   * The grid to draw the view on at its own pixel size: the latest one made
+   * for this style and pixel size that is near enough, or a new one.
+   */
+  private exactGridFor(
+    view: View,
+    size: Size,
+    ps: BigFloat,
+    style: Style,
+  ): Grid {
+    const store = this.exactAtlas!.store;
+    const grids = store.grids();
+    for (let i = grids.length - 1; i >= 0; i--) {
+      const g = grids[i];
+      if (!sameStyle(g.style, style)) continue;
+      if (Math.abs(ratio(ps, g.ps) - 1) > SAME_PIXEL_SIZE) continue;
+      const o = latticeOrigin(g, view, size);
+      if (Math.max(Math.abs(o.x), Math.abs(o.y)) > MAX_GRID_OFFSET) continue;
+      return g;
+    }
+    return store.addGrid(latticeFor(view, size), style);
+  }
+
+  /**
+   * A grid with `scale` to 2·scale canvas pixels per texel: one already made
+   * if there is one (the latest), or a new one. New ones share the last
+   * exact grid's anchor and have a power of two times its pixel size.
+   */
+  private previewGridFor(
+    view: View,
+    size: Size,
+    ps: BigFloat,
+    style: Style,
+    scale: number,
+  ): Grid {
+    const store = this.previewAtlas!.store;
+    const grids = store.grids();
+    for (let i = grids.length - 1; i >= 0; i--) {
+      const g = grids[i];
+      if (!sameStyle(g.style, style)) continue;
+      const p = latticePlacement(g, view, size);
+      if (p.scale < scale || p.scale >= 2 * scale) continue;
+      if (Math.max(Math.abs(p.x), Math.abs(p.y)) / p.scale > MAX_GRID_OFFSET) {
+        continue;
+      }
+      return g;
+    }
+    const base: Lattice =
+      this.baseGrid && sameStyle(this.baseGrid.style, style)
+        ? this.baseGrid
+        : latticeFor(view, size);
+    const k = Math.ceil(Math.log2(scale * ratio(ps, base.ps)) - 1e-9);
+    const gps = base.ps.mulPow2(k);
+    let anchor = base.anchor;
+    const p = latticePlacement({ anchor, ps: gps }, view, size);
+    if (Math.max(Math.abs(p.x), Math.abs(p.y)) / p.scale > MAX_GRID_OFFSET) {
+      anchor = latticeFor(view, size).anchor;
+    }
+    return store.addGrid({ anchor, ps: gps }, style);
+  }
+
+  /** Where a grid's world pixels lie on the canvas showing `view`. */
+  private placementOf(grid: Grid, view: View, size: Size) {
+    if (grid === this.exactGrid) {
+      return { scale: 1, x: -this.exactOrigin.x, y: -this.exactOrigin.y };
+    }
+    return latticePlacement(grid, view, size);
+  }
+
+  /** The exact grid's tiles that meet the canvas. */
+  private exactRange(size: Size) {
+    const o = this.exactOrigin;
+    return {
+      tx0: Math.floor(o.x / TILE),
+      tx1: Math.floor((o.x + size.width - 1) / TILE),
+      ty0: Math.floor(o.y / TILE),
+      ty1: Math.floor((o.y + size.height - 1) / TILE),
+    };
+  }
+
+  /**
+   * Which tiles to draw for the current params: previews where nothing of
+   * this style can be shown (if drawing it in full would take more than a
+   * frame of the schedule, or no exact grid is being drawn), then the exact
+   * grid's tiles on the canvas.
+   */
+  private buildQueue(view: View, size: Size, ps: BigFloat, schedule: Schedule) {
+    this.queue = [];
+    this.queued = 0;
+    this.queuedKeys.clear();
+    this.previewGrid = null;
+    const exactAtlas = this.exactAtlas!;
+    const previewAtlas = this.previewAtlas!;
+    const current = this.current;
+    if (current) {
+      const { plan, style } = current;
+      const exact = this.exactGrid;
+      const coverage = new Coverage(size, COVERAGE_CELL);
+      for (const atlas of [exactAtlas, previewAtlas]) {
+        for (const grid of atlas.store.grids()) {
+          if (!sameStyle(grid.style, style)) continue;
+          const p = this.placementOf(grid, view, size);
+          if (
+            grid !== exact &&
+            (p.scale < MIN_SHOWN_SCALE || p.scale > MAX_SHOWN_SCALE)
+          ) {
+            continue;
+          }
+          const t = grid.tile;
+          // Sharp tiles drawn at another iteration limit still count (they
+          // are redrawn in place, never under a preview). Preview tiles count
+          // only at this limit: a coarse picture at a much lower limit, with
+          // escaping points shown as inside, is no better than a new one.
+          const anyLimit = atlas === exactAtlas;
+          for (const e of atlas.store.entries(grid)) {
+            if (!e.complete) continue;
+            if (!anyLimit && e.maxIter !== plan.maxIter) continue;
+            const r = localRange(e.complete, t);
+            coverage.add(
+              p.x + (e.tx * t + r.x0) * p.scale,
+              p.y + (e.ty * t + r.y0) * p.scale,
+              p.x + (e.tx * t + r.x1) * p.scale,
+              p.y + (e.ty * t + r.y1) * p.scale,
+            );
+          }
+          coverage.endGrid();
+        }
+      }
+      const uncovered = coverage.uncovered();
+      if (uncovered.length > 0) {
+        const area = uncovered.reduce((sum, r) => sum + r.width * r.height, 0);
+        const fullMs = area * this.costPerPixel(plan);
+        const budget = schedule.budgetMs;
+        if (!exact || fullMs > budget) {
+          // Coarse enough to take no more than a couple of frames.
+          const scale =
+            PREVIEW_SCALES.find((s) => fullMs / (s * s) <= 2 * budget) ??
+            PREVIEW_SCALES[PREVIEW_SCALES.length - 1];
+          const grid = this.previewGridFor(view, size, ps, style, scale);
+          this.previewGrid = grid;
+          const p = latticePlacement(grid, view, size);
+          for (const t of tilesMeeting(p, grid.tile, uncovered, size)) {
+            const need = neededRect(p, grid.tile, t.tx, t.ty, t.area);
+            if (!need) continue;
+            const e = previewAtlas.store.get(grid, t.tx, t.ty);
+            if (e && entryDone(e, plan.maxIter, need)) continue;
+            this.enqueue(previewAtlas, grid, t.tx, t.ty, need);
+          }
+        }
+      }
+      if (exact) {
+        const p = this.placementOf(exact, view, size);
+        const canvas = { x: 0, y: 0, ...size };
+        for (const { tx, ty } of visibleTiles(this.exactOrigin, size, TILE)) {
+          const need = neededRect(p, TILE, tx, ty, canvas);
+          if (!need) continue;
+          const e = exactAtlas.store.get(exact, tx, ty);
+          if (e && entryDone(e, plan.maxIter, need)) continue;
+          this.enqueue(exactAtlas, exact, tx, ty, need);
+        }
+      }
+    }
+    exactAtlas.store.prune([this.exactGrid, this.baseGrid]);
+    previewAtlas.store.prune([this.previewGrid]);
+  }
+
+  private enqueue(
+    atlas: Atlas,
+    grid: Grid,
+    tx: number,
+    ty: number,
+    need: Rect,
+  ) {
+    this.queue.push({ atlas, grid, tx, ty, need });
+    this.queuedKeys.add(`${grid.id}:${tx},${ty}`);
+  }
+
+  /**
+   * Which tiles of a store to give up first for a new one: tiles of another
+   * style and previews at another iteration limit, then tiles not shown last
+   * frame, least recently shown first.
+   * Tiles waiting to be drawn and the exact grid's tiles on the canvas are
+   * kept.
+   */
+  private evictionRank(store: TileStore, size: Size): EvictionRank {
+    const style = this.current?.style;
+    const exact = this.exactGrid;
+    const r = this.exactRange(size);
+    return (e) => {
+      if (this.queuedKeys.has(`${e.grid.id}:${e.tx},${e.ty}`)) return null;
+      if (
+        e.grid === exact &&
+        e.tx >= r.tx0 &&
+        e.tx <= r.tx1 &&
+        e.ty >= r.ty0 &&
+        e.ty <= r.ty1
+      ) {
+        return null;
+      }
+      if (!style || !sameStyle(e.grid.style, style)) return 0;
+      // A preview at another iteration limit no longer counts as cover.
+      if (
+        store === this.previewAtlas?.store &&
+        e.maxIter !== this.current?.plan.maxIter
+      ) {
+        return 0;
+      }
+      return e.lastUsed < store.now ? 1 : 2;
+    };
+  }
+
+  /**
+   * The BLA table for drawing on a grid, if it serves every pixel of its
+   * tiles. Preview tiles reach further beyond the canvas than exact ones.
+   */
+  private blaFor(
+    plan: Plan,
+    grid: Grid,
+    preview: boolean,
+    view: View,
+    size: Size,
+  ): BlaTable | null {
+    if (plan.mode !== 'perturb' || !plan.bla) return null;
+    if (!preview) return plan.bla;
+    // Preview texels meeting the canvas, and their aprons, reach up to two
+    // texels beyond it.
+    const scale = ratio(grid.ps, pixelSize(view, size));
+    const margin = (APRON + 1) * scale * Math.SQRT2;
+    return blaCovers(plan.orbit, plan.bla.log2DcMax, plan.params, size, margin)
+      ? plan.bla
+      : null;
+  }
+
+  /**
+   * Bind the program for a plan and set every uniform but uOrigin, for
+   * drawing on `lattice` with the given BLA table (perturbation only).
+   */
+  private applyPlan(
+    plan: Plan,
+    lattice: Lattice,
+    bla: BlaTable | null,
+  ): Program {
     const gl = this.gl;
     const p = plan.params;
     const prog = plan.mode === 'direct' ? this.direct : this.perturb;
@@ -1085,26 +1531,24 @@ export class FractalRenderer {
     gl.uniform1f(prog.loc('uBailout'), p.bailout);
     gl.uniform1i(prog.loc('uSmooth'), p.smooth ? 1 : 0);
     gl.uniform3f(prog.loc('uInterior'), ...p.interior);
-    gl.uniform2f(prog.loc('uResolution'), width, height);
     gl.uniform1i(prog.loc('uKind'), p.kind === 'mandelbrot' ? 0 : 1);
     gl.uniform1i(prog.loc('uMaxIter'), plan.maxIter);
-    // Same mapping as src/math/viewport.ts, in this target's pixels.
-    const ps = pixelSize(p.view, { width, height });
 
     if (plan.mode === 'direct') {
       gl.uniform2f(
         prog.loc('uCenter'),
-        p.view.re.toNumber(),
-        p.view.im.toNumber(),
+        lattice.anchor.re.toNumber(),
+        lattice.anchor.im.toNumber(),
       );
-      gl.uniform1f(prog.loc('uPixelSize'), ps.toNumber());
+      gl.uniform1f(prog.loc('uPixelSize'), lattice.ps.toNumber());
       gl.uniform2f(prog.loc('uC'), p.c.re.toNumber(), p.c.im.toNumber());
     } else {
-      const fe = ps.toFloatExp();
+      const fe = lattice.ps.toFloatExp();
       gl.uniform1f(prog.loc('uPixelMant'), fe.mant);
       gl.uniform1i(prog.loc('uPixelExp'), fe.exp);
-      gl.uniform2f(prog.loc('uRefOffsetMant'), ...plan.offset.mant);
-      gl.uniform1i(prog.loc('uRefOffsetExp'), plan.offset.exp);
+      const offset = feOffset(lattice.anchor, plan.orbit.ref);
+      gl.uniform2f(prog.loc('uRefOffsetMant'), ...offset.mant);
+      gl.uniform1i(prog.loc('uRefOffsetExp'), offset.exp);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.orbitTex);
       gl.uniform1i(prog.loc('uOrbit'), 1);
@@ -1118,7 +1562,6 @@ export class FractalRenderer {
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.blaTex);
       gl.uniform1i(prog.loc('uBla'), 2);
-      const bla = plan.bla;
       gl.uniform1i(prog.loc('uBlaOn'), bla ? 1 : 0);
       if (bla) {
         gl.uniform1i(prog.loc('uBlaWidth'), this.blaWidth);
@@ -1133,81 +1576,20 @@ export class FractalRenderer {
         gl.uniform1iv(prog.loc('uBlaStartB'), starts);
       }
     }
-  }
-
-  /** Estimated GPU milliseconds per pixel for a plan, typical or at worst. */
-  private costPerPixel(plan: Plan, worst = false): number {
-    const iterations = worst ? plan.maxIter : plan.costIter;
-    return iterations / this.throughput.get(costKey(plan));
-  }
-
-  private makeJob(plan: Plan, width: number, height: number): Job {
-    const perPixel = this.costPerPixel(plan);
-    const fullMs = width * height * perPixel;
-    const passes: Pass[] = [];
-    if (fullMs > SCHEDULES.settled.budgetMs) {
-      // Too much for one frame: show a coarse preview first, coarse enough
-      // to take no more than a couple of frames.
-      const scale =
-        PREVIEW_SCALES.find(
-          (s) => fullMs / (s * s) <= 2 * SCHEDULES.settled.budgetMs,
-        ) ?? PREVIEW_SCALES[PREVIEW_SCALES.length - 1];
-      const w = Math.max(1, Math.ceil(width / scale));
-      const h = Math.max(1, Math.ceil(height / scale));
-      passes.push({
-        scale,
-        width: w,
-        height: h,
-        tiles: makeTiles({ x: 0, y: 0, width: w, height: h }, TILE_SIZES[0]),
-        next: 0,
-      });
-    }
-    passes.push({
-      scale: 1,
-      width,
-      height,
-      tiles: makeTiles({ x: 0, y: 0, width, height }, TILE_SIZES[0]),
-      next: 0,
-    });
-    return { plan, passes, pass: 0 };
+    return prog;
   }
 
   /**
-   * Draw the image of display[front] (showing shownView) moved and scaled
-   * to `view` into the other display image, and make that the front.
+   * Estimated GPU milliseconds per pixel for a plan, typical or at worst,
+   * drawn as `key` says (by default with the plan's BLA table, if any).
    */
-  private reprojectTo(view: View) {
-    const gl = this.gl;
-    const [a, b] = this.display!;
-    const from = this.front === 0 ? a : b;
-    const to = this.front === 0 ? b : a;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, to.framebuffer);
-    gl.viewport(0, 0, to.width, to.height);
-    gl.disable(gl.SCISSOR_TEST);
-    const map = this.shownView
-      ? reprojection(this.shownView, view, {
-          width: to.width,
-          height: to.height,
-        })
-      : null;
-    if (map && Number.isFinite(map.scale) && map.scale > 0) {
-      const prog = this.reproject;
-      gl.useProgram(prog.program);
-      gl.bindVertexArray(this.vao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, from.texture);
-      gl.uniform1i(prog.loc('uPrevious'), 0);
-      gl.uniform2f(prog.loc('uResolution'), to.width, to.height);
-      gl.uniform1f(prog.loc('uScale'), map.scale);
-      // Screen y is down, GL's is up.
-      gl.uniform2f(prog.loc('uShift'), map.dx, -map.dy);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    } else {
-      gl.clearColor(0, 0, 0, 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
-    this.front = 1 - this.front;
-    this.shownView = view;
+  private costPerPixel(
+    plan: Plan,
+    worst = false,
+    key: CostKey = costKey(plan),
+  ): number {
+    const iterations = worst ? plan.maxIter : plan.costIter;
+    return iterations / this.throughput.get(key);
   }
 
   private tick() {
@@ -1225,8 +1607,13 @@ export class FractalRenderer {
     ) {
       gl.deleteSync(this.batches.shift()!.fence);
     }
-    if (this.batches.length === 0 && !this.job && !this.dirty) {
-      // The GPU has finished everything issued, so a completed job is on screen.
+    if (
+      this.batches.length === 0 &&
+      this.queued >= this.queue.length &&
+      !this.dirty
+    ) {
+      // The GPU has finished everything issued, so the finished picture is
+      // on screen.
       this.canvas.dataset.renderState = 'done';
     }
     const schedule: Schedule =
@@ -1234,121 +1621,66 @@ export class FractalRenderer {
         ? SCHEDULES.interactive
         : SCHEDULES.settled;
     this.throughput.frame(now, oldest, schedule.adapt);
-    const width = gl.drawingBufferWidth;
-    const height = gl.drawingBufferHeight;
+    const params = this.params;
+    if (!params) return;
+    const size = this.drawingSize();
+    this.ensureAtlases(size);
+    const view = params.view;
     let moved = false;
-    if (this.dirty && this.params) {
-      this.ensureTargets(width, height);
-      const view = this.params.view;
-      if (this.shownView !== view) {
-        // Show the last picture moved to the new view straight away.
-        this.reprojectTo(view);
-        moved = true;
-      }
+    if (this.dirty) {
+      const shownSize = `${size.width}×${size.height}`;
+      moved = this.shownView !== view || this.shownSize !== shownSize;
+      const ps = pixelSize(view, size);
+      // While the view's scale changes from frame to frame, the cached tiles
+      // are shown scaled and nothing is drawn at full resolution (it would
+      // be out of date by the next frame). Previews still fill what nothing
+      // covers. A resize also changes the pixel size, but it is not a zoom:
+      // the canvas's first measurement, for one, must not hold back the
+      // first sharp tiles.
+      this.zooming =
+        this.lastZoomRadius !== null && !view.r.equals(this.lastZoomRadius);
+      this.lastZoomRadius = view.r;
       const plan = this.plan();
-      if (!plan) {
-        // Waiting for a reference orbit (setReference re-triggers). Keep
-        // showing the reprojected picture meanwhile.
-        this.job = null;
-        this.drawn = null;
-        if (moved) this.present();
-        return;
-      }
-      this.dirty = false;
-      if (plan.maxIter !== this.reportedIterations) {
+      if (plan && plan.maxIter !== this.reportedIterations) {
         this.reportedIterations = plan.maxIter;
         this.onIterations(plan.maxIter);
       }
-      const drawn = this.drawn;
-      if (
-        !moved &&
-        drawn &&
-        drawn.width === width &&
-        drawn.height === height &&
-        samePicture(drawn.plan, plan)
-      ) {
-        // Nothing new to see: finish the job in progress (if any) with the
-        // new plan, which may draw faster.
-        const full = this.job?.passes[this.job.passes.length - 1];
-        const started = !full || full.next > 0;
-        drawn.allBla = (drawn.allBla || !started) && costKey(plan) === 'bla';
-        if (this.job) this.job.plan = plan;
-        drawn.plan = plan;
-      } else {
-        this.job = this.makeJob(plan, width, height);
-        this.drawn = { plan, width, height, allBla: costKey(plan) === 'bla' };
+      const style = styleOf(params);
+      this.exactGrid = this.zooming
+        ? null
+        : this.exactGridFor(view, size, ps, style);
+      if (this.exactGrid) {
+        this.baseGrid = this.exactGrid;
+        this.exactOrigin = latticeOrigin(this.exactGrid, view, size);
       }
+      this.current = plan ? { plan, style } : null;
+      this.buildQueue(view, size, ps, schedule);
+      // Without a plan, setReference draws again once the orbit is ready.
+      // While zooming, the next frame tells whether the zoom has paused.
+      this.dirty = this.zooming || !plan;
     }
-    const job = this.job;
-    if (!job || this.batches.length >= schedule.maxInFlight) {
+    const current = this.current;
+    const work = current !== null && this.queued < this.queue.length;
+    if (!work || this.batches.length >= schedule.maxInFlight) {
       if (moved) this.present();
       // Keep checking until the last fences signal and the frame is done.
-      if (this.batches.length > 0 || job) this.schedule();
-      // Nothing was left to draw (the new plan matched the finished picture).
-      else this.canvas.dataset.renderState = 'done';
+      if (this.batches.length > 0 || work || this.zooming) this.schedule();
+      // Nothing was left to draw (the cache had it all).
+      else if (!this.dirty) this.canvas.dataset.renderState = 'done';
       return;
     }
 
-    const display = this.display![this.front];
-    const preview = this.preview!;
-    // While the view moves, every frame must be on time, so allow for tiles
-    // where all pixels run to the limit: the centre, drawn first, is often the
-    // inside of the mini-brot being zoomed in on.
-    const perPixel = this.costPerPixel(
-      job.plan,
-      schedule === SCHEDULES.interactive,
+    const { estimateMs, mode, previewDone } = this.drawQueue(
+      current.plan,
+      schedule,
+      view,
+      size,
     );
-    // Tiles are queued at the largest size and split as the throughput
-    // estimate requires, so they grow again as the estimate improves.
-    // No tile may exceed the frame's budget: one 4 ms tile per presented
-    // frame already halves the frame rate.
-    const side = tileSide(
-      perPixel,
-      Math.min(DRAW_BUDGET_MS, schedule.budgetMs),
-    );
-    const firstPass = job.pass;
-    let estimateMs = 0;
-    while (job.pass < job.passes.length) {
-      const pass = job.passes[job.pass];
-      const target = pass.scale === 1 ? display : preview;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.viewport(0, 0, pass.width, pass.height);
-      this.applyPlan(job.plan, pass.width, pass.height);
-      gl.enable(gl.SCISSOR_TEST);
-      const first = pass.next;
-      while (pass.next < pass.tiles.length) {
-        const t = pass.tiles[pass.next];
-        if (t.width > side || t.height > side) {
-          const parts = makeTiles(t, side, pass.width / 2, pass.height / 2);
-          pass.tiles.splice(pass.next, 1, ...parts);
-          continue;
-        }
-        const ms = t.width * t.height * perPixel;
-        // Always draw at least one tile per frame.
-        if (estimateMs > 0 && estimateMs + ms > schedule.budgetMs) break;
-        // Preview tiles get a one-texel apron: they are scaled up with
-        // linear filtering, which reads just beyond each tile's edge.
-        const apron = pass.scale === 1 ? 0 : 1;
-        gl.scissor(
-          t.x - apron,
-          t.y - apron,
-          t.width + 2 * apron,
-          t.height + 2 * apron,
-        );
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        estimateMs += ms;
-        pass.next++;
-      }
-      gl.disable(gl.SCISSOR_TEST);
-      if (pass.scale !== 1) this.blitPreview(pass, first, display);
-      if (pass.next < pass.tiles.length) break;
-      job.pass++;
-    }
-    const finished = job.pass >= job.passes.length;
+    const finished = this.queued >= this.queue.length;
     if (
       moved ||
       finished ||
-      job.pass !== firstPass ||
+      previewDone ||
       now - this.presentedAt >= schedule.presentEveryMs
     ) {
       this.present();
@@ -1356,8 +1688,8 @@ export class FractalRenderer {
 
     const issued: Batch = {
       fence: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!,
-      mode: costKey(job.plan),
-      work: estimateMs * this.throughput.get(costKey(job.plan)),
+      mode,
+      work: estimateMs * this.throughput.get(mode),
       estimateMs,
       budgetMs: schedule.budgetMs,
       issuedAt: performance.now(),
@@ -1365,56 +1697,268 @@ export class FractalRenderer {
     this.batches.push(issued);
     this.throughput.issued(issued);
     gl.flush();
-    if (finished) this.job = null;
     this.schedule();
   }
 
-  /** Scale preview tiles [first, pass.next) up into the display image. */
-  private blitPreview(pass: Pass, first: number, display: Target) {
+  /**
+   * Draw queued tiles for up to a frame's budget. Returns the estimated
+   * cost, the shader path most of it went to, and whether a preview tile
+   * was finished.
+   */
+  private drawQueue(plan: Plan, schedule: Schedule, view: View, size: Size) {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.preview!.framebuffer);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, display.framebuffer);
-    const sx = display.width / pass.width;
-    const sy = display.height / pass.height;
-    for (let i = first; i < pass.next; i++) {
-      const t = pass.tiles[i];
-      gl.blitFramebuffer(
-        t.x,
-        t.y,
-        t.x + t.width,
-        t.y + t.height,
-        Math.round(t.x * sx),
-        Math.round(t.y * sy),
-        Math.round((t.x + t.width) * sx),
-        Math.round((t.y + t.height) * sy),
-        gl.COLOR_BUFFER_BIT,
-        gl.LINEAR,
+    // While the view moves, every frame must be on time, so allow for tiles
+    // where all pixels run to the limit: the centre, drawn first, is often
+    // the inside of the mini-brot being zoomed in on.
+    const worst = schedule === SCHEDULES.interactive;
+    // No draw may exceed the frame's budget: one 4 ms draw per presented
+    // frame already halves the frame rate.
+    const drawBudget = Math.min(DRAW_BUDGET_MS, schedule.budgetMs);
+    const msBy = new Map<CostKey, number>();
+    const blaBy = new Map<Grid, BlaTable | null>();
+    const ranks = new Map<TileStore, EvictionRank>();
+    let estimateMs = 0;
+    let previewDone = false;
+    let applied: { grid: Grid; bla: BlaTable | null; prog: Program } | null =
+      null;
+    gl.enable(gl.SCISSOR_TEST);
+    while (this.queued < this.queue.length) {
+      const item = this.queue[this.queued];
+      const { store } = item.atlas;
+      const preview = item.atlas === this.previewAtlas;
+      let rank = ranks.get(store);
+      if (!rank) {
+        rank = this.evictionRank(store, size);
+        ranks.set(store, rank);
+      }
+      const got = store.obtain(item.grid, item.tx, item.ty, rank);
+      if (!got) {
+        // Every slot holds a tile still needed: skip this one.
+        this.queued++;
+        continue;
+      }
+      const { entry, fresh } = got;
+      const slot = store.slotOrigin(entry.slot);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, item.atlas.framebuffers[slot.layer]);
+      gl.viewport(0, 0, store.layerSide, store.layerSide);
+      if (fresh) {
+        // Parts not drawn yet show whatever lies beneath.
+        const side = store.tile + 2 * APRON;
+        gl.scissor(slot.x, slot.y, side, side);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      requireRect(entry, item.need, plan.maxIter);
+      if (entry.remaining.length === 0) {
+        this.queued++;
+        continue;
+      }
+      let bla = blaBy.get(item.grid);
+      if (bla === undefined) {
+        bla = this.blaFor(plan, item.grid, preview, view, size);
+        blaBy.set(item.grid, bla);
+      }
+      const key: CostKey = bla ? 'bla' : plan.mode;
+      const perPixel = this.costPerPixel(plan, worst, key);
+      const rect = entry.remaining[0];
+      // Tiles are split as the throughput estimate requires.
+      const parts = splitRect(rect, tileSide(perPixel, drawBudget));
+      if (parts.length > 1) {
+        entry.remaining.splice(0, 1, ...parts);
+        continue;
+      }
+      const ms = rect.width * rect.height * perPixel;
+      // Always draw at least one part per frame.
+      if (estimateMs > 0 && estimateMs + ms > schedule.budgetMs) break;
+      if (!applied || applied.grid !== item.grid || applied.bla !== bla) {
+        const prog = this.applyPlan(plan, item.grid, bla);
+        applied = { grid: item.grid, bla, prog };
+      }
+      // The anchor's position in this layer's pixels (see the slot layout
+      // in tile-cache.ts: the tile is stored upright, top row highest).
+      const t = store.tile;
+      gl.uniform2f(
+        applied.prog.loc('uOrigin'),
+        slot.x + APRON - item.tx * t,
+        slot.y + APRON + t + item.ty * t,
       );
+      gl.scissor(slot.x + rect.x, slot.y + rect.y, rect.width, rect.height);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      finishPart(entry);
+      if (!bla) entry.allBla = false;
+      estimateMs += ms;
+      msBy.set(key, (msBy.get(key) ?? 0) + ms);
+      const pixels = rect.width * rect.height;
+      if (preview) this.stats.previewPixels += pixels;
+      else this.stats.exactPixels += pixels;
+      if (entry.remaining.length === 0) {
+        this.queued++;
+        if (preview) {
+          this.stats.previewTiles++;
+          previewDone = true;
+        } else {
+          this.stats.exactTiles++;
+        }
+      }
     }
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.disable(gl.SCISSOR_TEST);
+    let mode = costKey(plan);
+    let most = -1;
+    for (const [k, ms] of msBy) {
+      if (ms > most) {
+        most = ms;
+        mode = k;
+      }
+    }
+    return { estimateMs, mode, previewDone };
   }
 
-  /** Copy the display image to the canvas. */
+  /**
+   * Is a canvas rect (clipped to the canvas) covered by finished parts of
+   * the exact grid's tiles? Tiles of other grids there are hidden anyway.
+   */
+  private coveredByExact(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    size: Size,
+  ): boolean {
+    const grid = this.exactGrid;
+    const atlas = this.exactAtlas;
+    if (!grid || !atlas) return false;
+    x0 = Math.max(0, x0);
+    y0 = Math.max(0, y0);
+    x1 = Math.min(size.width, x1);
+    y1 = Math.min(size.height, y1);
+    if (x1 <= x0 || y1 <= y0) return true;
+    const o = this.exactOrigin;
+    const p = { scale: 1, x: -o.x, y: -o.y };
+    const area = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    const tx1 = Math.floor((x1 + o.x - 1e-6) / TILE);
+    const ty1 = Math.floor((y1 + o.y - 1e-6) / TILE);
+    for (let ty = Math.floor((y0 + o.y) / TILE); ty <= ty1; ty++) {
+      for (let tx = Math.floor((x0 + o.x) / TILE); tx <= tx1; tx++) {
+        const need = neededRect(p, TILE, tx, ty, area);
+        if (!need) continue;
+        const e = atlas.store.get(grid, tx, ty);
+        if (!e || !containsRect(e.complete, need)) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Show the cached tiles at the current view: tiles of other styles first,
+   * then other grids coarsest first, then the exact grid on top.
+   */
   private present() {
     const gl = this.gl;
+    const params = this.params!;
+    const view = params.view;
+    const size = this.drawingSize();
     this.presentedAt = performance.now();
-    const display = this.display![this.front];
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, display.framebuffer);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(
-      0,
-      0,
-      display.width,
-      display.height,
-      0,
-      0,
-      display.width,
-      display.height,
-      gl.COLOR_BUFFER_BIT,
-      gl.NEAREST,
-    );
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    this.shownView = view;
+    this.shownSize = `${size.width}×${size.height}`;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, size.width, size.height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const style = styleOf(params);
+    const exact = this.exactGrid;
+    const maxIter = this.current?.plan.maxIter;
+    // Bottom to top: tiles of another picture; preview tiles drawn at
+    // another iteration limit (at a low one, much of the view shows as
+    // inside, so they are only a stopgap where nothing else is cached); the
+    // rest of this picture, coarse first; the exact grid.
+    const layers: {
+      atlas: Atlas;
+      grid: Grid;
+      p: { scale: number; x: number; y: number };
+      rank: number;
+      /** Preview tiles only: draw those at another limit (true) or this one. */
+      stale?: boolean;
+    }[] = [];
+    for (const atlas of [this.exactAtlas, this.previewAtlas]) {
+      if (!atlas) continue;
+      atlas.store.now++;
+      for (const grid of atlas.store.grids()) {
+        const p = this.placementOf(grid, view, size);
+        if (
+          grid !== exact &&
+          (p.scale < MIN_SHOWN_SCALE || p.scale > MAX_SHOWN_SCALE)
+        ) {
+          continue;
+        }
+        if (!sameStyle(grid.style, style)) {
+          layers.push({ atlas, grid, p, rank: 0 });
+        } else if (atlas === this.previewAtlas) {
+          layers.push({ atlas, grid, p, rank: 1, stale: true });
+          layers.push({ atlas, grid, p, rank: 2, stale: false });
+        } else {
+          layers.push({ atlas, grid, p, rank: grid === exact ? 3 : 2 });
+        }
+      }
+    }
+    layers.sort((a, b) => a.rank - b.rank || b.p.scale - a.p.scale);
+    const prog = this.tiles;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(prog.program);
+    gl.bindVertexArray(this.tilesVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(prog.loc('uAtlas'), 0);
+    gl.uniform2f(prog.loc('uCanvas'), size.width, size.height);
+    for (const { atlas, grid, p, stale } of layers) {
+      const { store } = atlas;
+      const span = grid.tile * p.scale;
+      let n = 0;
+      for (const e of store.entries(grid)) {
+        if (stale !== undefined && stale === (e.maxIter === maxIter)) continue;
+        const x = p.x + e.tx * span;
+        const y = p.y + e.ty * span;
+        if (x >= size.width || y >= size.height) continue;
+        if (x + span <= 0 || y + span <= 0) continue;
+        if (
+          grid !== exact &&
+          this.coveredByExact(x, y, x + span, y + span, size)
+        ) {
+          continue;
+        }
+        e.lastUsed = store.now;
+        const slot = store.slotOrigin(e.slot);
+        if ((n + 1) * 5 > this.instanceData.length) {
+          const grown = new Float32Array(
+            Math.max(1280, this.instanceData.length * 2),
+          );
+          grown.set(this.instanceData);
+          this.instanceData = grown;
+        }
+        const d = this.instanceData;
+        const i = n * 5;
+        d[i] = x;
+        d[i + 1] = y;
+        d[i + 2] = slot.x;
+        d[i + 3] = slot.y;
+        d[i + 4] = slot.layer;
+        n++;
+      }
+      if (n === 0) continue;
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        this.instanceData.subarray(0, n * 5),
+        gl.DYNAMIC_DRAW,
+      );
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.texture);
+      gl.uniform1f(prog.loc('uSpan'), span);
+      gl.uniform1f(prog.loc('uTile'), grid.tile);
+      gl.uniform1f(prog.loc('uLayerSide'), store.layerSide);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+    }
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
   }
 
   /**
@@ -1430,7 +1974,18 @@ export class FractalRenderer {
     const height = gl.drawingBufferHeight;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, width, height);
-    this.applyPlan(plan, width, height);
+    // The view's own lattice with the anchor at the canvas centre: the same
+    // arithmetic as the CPU mirror in src/math/perturbation.ts.
+    const view = plan.params.view;
+    const prog = this.applyPlan(
+      plan,
+      {
+        anchor: { re: view.re, im: view.im },
+        ps: pixelSize(view, { width, height }),
+      },
+      plan.mode === 'perturb' ? plan.bla : null,
+    );
+    gl.uniform2f(prog.loc('uOrigin'), width / 2, height / 2);
     if (scissor) {
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(scissor.x, scissor.y, scissor.width, scissor.height);
@@ -1454,6 +2009,28 @@ export class FractalRenderer {
     if (!this.drawNow()) {
       throw new Error('Not ready to draw (reference orbit pending)');
     }
+    return this.readPixels(points);
+  }
+
+  /**
+   * Show the cached picture again and read back RGB at CSS-pixel positions,
+   * as samplePixels does, but from what is on screen rather than from a
+   * fresh render. For tests.
+   */
+  presentedPixels(
+    points: { x: number; y: number }[],
+  ): [number, number, number][] {
+    if (!this.live || this.gl.isContextLost() || !this.params) {
+      throw new Error('Nothing to show');
+    }
+    this.present();
+    return this.readPixels(points);
+  }
+
+  /** Read RGB from the canvas at CSS-pixel positions (top-left origin). */
+  private readPixels(
+    points: { x: number; y: number }[],
+  ): [number, number, number][] {
     const gl = this.gl;
     const rect = this.canvas.getBoundingClientRect();
     const sx = gl.drawingBufferWidth / rect.width;
@@ -1486,18 +2063,16 @@ export class FractalRenderer {
     for (const b of this.batches) gl.deleteSync(b.fence);
     gl.deleteProgram(this.direct.program);
     gl.deleteProgram(this.perturb.program);
-    gl.deleteProgram(this.reproject.program);
+    gl.deleteProgram(this.tiles.program);
     gl.deleteBuffer(this.buffer);
     gl.deleteVertexArray(this.vao);
+    gl.deleteBuffer(this.instanceBuffer);
+    gl.deleteVertexArray(this.tilesVao);
     gl.deleteTexture(this.paletteTex);
     gl.deleteTexture(this.orbitTex);
     gl.deleteTexture(this.blaTex);
-    for (const t of [...(this.display ?? []), this.preview]) {
-      if (t) {
-        gl.deleteFramebuffer(t.framebuffer);
-        gl.deleteTexture(t.texture);
-      }
-    }
+    this.deleteAtlas(this.exactAtlas);
+    this.deleteAtlas(this.previewAtlas);
   }
 }
 

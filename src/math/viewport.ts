@@ -134,21 +134,65 @@ export function zoomBy(view: View, factor: number): View {
 }
 
 /**
- * Where view `to` sits within an image of view `from` (both `size` pixels).
- * The pixel at offset (u, v) from the centre of `to` lies at offset
- * (dx + u·scale, dy + v·scale) from the centre of `from`, in the same screen
- * convention (y down). Works at any depth.
+ * A pixel lattice fixed in the complex plane, which the renderer caches
+ * tiles on (see src/render/tile-cache.ts). World pixel (X, Y), with x right
+ * and y down, has its centre at anchor + ((X + ½)·ps, −(Y + ½)·ps). A
+ * continuous world position (x, y) is the point anchor + (x·ps, −y·ps), so
+ * pixel (X, Y) spans [X, X + 1) × [Y, Y + 1).
  */
-export function reprojection(
-  from: View,
-  to: View,
-  size: Size,
-): { scale: number; dx: number; dy: number } {
-  const psFrom = pixelSize(from, size);
+export type Lattice = { anchor: BigComplex; ps: BigFloat };
+
+/**
+ * The lattice whose pixels are exactly the pixels of `view` on a canvas of
+ * `size`, anchored at the canvas's top-left corner: canvas pixel (i, j) is
+ * world pixel (i, j). (Tiles of 2ⁿ pixels then start at the canvas edge, so
+ * fewer of them reach beyond it.)
+ */
+export function latticeFor(view: View, size: Size): Lattice {
+  const ps = pixelSize(view, size);
   return {
-    scale: ratio(pixelSize(to, size), psFrom),
-    dx: ratio(to.re.sub(from.re), psFrom),
-    dy: -ratio(to.im.sub(from.im), psFrom),
+    anchor: {
+      re: view.re.sub(ps.mulNumber(size.width / 2)),
+      im: view.im.add(ps.mulNumber(size.height / 2)),
+    },
+    ps,
+  };
+}
+
+/**
+ * Where a lattice lies on the canvas showing `view`: world position (x, y)
+ * is at canvas pixel position (offsetX + x·scale, offsetY + y·scale), with
+ * canvas y down. Works at any depth.
+ */
+export function latticePlacement(
+  lattice: Lattice,
+  view: View,
+  size: Size,
+): { scale: number; x: number; y: number } {
+  const ps = pixelSize(view, size);
+  return {
+    scale: ratio(lattice.ps, ps),
+    x: ratio(lattice.anchor.re.sub(view.re), ps) + size.width / 2,
+    y: ratio(view.im.sub(lattice.anchor.im), ps) + size.height / 2,
+  };
+}
+
+/**
+ * The world pixel at the canvas's top-left corner, for a lattice with the
+ * view's pixel size: the view's own position rounded to whole pixels, so
+ * the canvas shows lattice pixels unresampled, within half a pixel of the
+ * exact view.
+ */
+export function latticeOrigin(
+  lattice: Lattice,
+  view: View,
+  size: Size,
+): { x: number; y: number } {
+  const p = latticePlacement(lattice, view, size);
+  // (`+ 0` turns −0 into 0.)
+  return {
+    x: Math.round(-p.x / p.scale) + 0,
+    y: Math.round(-p.y / p.scale) + 0,
   };
 }
 

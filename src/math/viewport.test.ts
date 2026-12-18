@@ -7,7 +7,9 @@ import {
   panByPixels,
   pixelSize,
   pixelToComplex,
-  reprojection,
+  latticeFor,
+  latticeOrigin,
+  latticePlacement,
   zoomAt,
   zoomBy,
   type View,
@@ -92,21 +94,53 @@ describe.each([
     }
   });
 
-  it('reprojection maps pixels of the new view onto the old image', () => {
-    const next = zoomAt(panByPixels(view, size, 37, -12), size, 300, 700, 0.6);
-    const { scale, dx, dy } = reprojection(view, next, size);
-    expect(scale).toBeCloseTo(0.6, 9);
-    for (const [x, y] of [
-      [0, 0],
-      [300, 700],
-      [1599, 450],
-    ]) {
-      const z = pixelToComplex(next, size, x, y);
-      const old = complexToPixel(view, size, z);
-      const u = x - size.width / 2;
-      const v = y - size.height / 2;
-      expect(old.x - size.width / 2).toBeCloseTo(dx + u * scale, 4);
-      expect(old.y - size.height / 2).toBeCloseTo(dy + v * scale, 4);
+  it('a lattice for a view has its pixels exactly on the canvas pixels', () => {
+    for (const sz of [size, { width: 801, height: 451 }]) {
+      const lat = latticeFor(view, sz);
+      const p = latticePlacement(lat, view, sz);
+      expect(p.scale).toBe(1);
+      expect(p.x).toBeCloseTo(0, 9);
+      expect(p.y).toBeCloseTo(0, 9);
+      expect(latticeOrigin(lat, view, sz)).toEqual({ x: 0, y: 0 });
+      // Centre of canvas pixel (3, 5) = centre of world pixel (3, 5).
+      const z = pixelToComplex(view, sz, 3.5, 5.5);
+      const ps = lat.ps;
+      const tol = ps.mulNumber(1e-9);
+      expectClose(z.re, lat.anchor.re.add(ps.mulNumber(3.5)), tol);
+      expectClose(z.im, lat.anchor.im.sub(ps.mulNumber(5.5)), tol);
+    }
+  });
+
+  it('a pan by whole pixels moves a lattice by whole pixels', () => {
+    for (const v of [view, makeView('-1.25', '0.1', '1e-200')]) {
+      const lat = latticeFor(v, size);
+      const moved = panByPixels(v, size, 37, -12);
+      const p = latticePlacement(lat, moved, size);
+      expect(p.scale).toBeCloseTo(1, 12);
+      expect(p.x).toBeCloseTo(37, 6);
+      expect(p.y).toBeCloseTo(-12, 6);
+      expect(latticeOrigin(lat, moved, size)).toEqual({ x: -37, y: 12 });
+    }
+  });
+
+  it('places a lattice on a zoomed and panned view', () => {
+    for (const v of [view, makeView('-1.25', '0.1', '1e-200')]) {
+      const lat = latticeFor(v, size);
+      const next = zoomAt(panByPixels(v, size, 37, -12), size, 300, 700, 0.6);
+      const p = latticePlacement(lat, next, size);
+      expect(p.scale).toBeCloseTo(1 / 0.6, 9);
+      // A pixel of the old view lands where the new view shows its point.
+      for (const [x, y] of [
+        [0, 0],
+        [300, 700],
+        [1599, 450],
+      ]) {
+        const z = pixelToComplex(v, size, x, y);
+        const there = complexToPixel(next, size, z);
+        // Old canvas pixel positions are world positions.
+        expect(there.x).toBeCloseTo(p.x + x * p.scale, 4);
+        expect(there.y).toBeCloseTo(p.y + y * p.scale, 4);
+      }
     }
   });
 });

@@ -6,6 +6,7 @@ import { makeView } from '../math/viewport';
 import {
   referenceTargetFor,
   suggestionStale,
+  TILE_OVERHANG_PX,
   usableBla,
   type RenderParams,
 } from './FractalRenderer';
@@ -54,10 +55,10 @@ function orbitFor(p: RenderParams): ReferenceOrbit {
 }
 
 describe('usableBla', () => {
-  it('asks for a table covering the view and the refresh margin', () => {
+  it('asks for a table covering the view, the refresh margin and tile overhang', () => {
     const target = referenceTargetFor(params(), SIZE);
     expect(target.blaLog2DcMax).toBeCloseTo(
-      blaLog2DcMax(Math.log2(1e-25), SIZE, 768),
+      blaLog2DcMax(Math.log2(1e-25), SIZE, 768 + TILE_OVERHANG_PX),
       10,
     );
   });
@@ -85,6 +86,8 @@ describe('usableBla', () => {
       ),
     });
     expect(usableBla(orbit, near, SIZE)).toBe(orbit.bla);
+    // Including the parts of edge tiles beyond the canvas.
+    expect(usableBla(orbit, near, SIZE, TILE_OVERHANG_PX)).toBe(orbit.bla);
     const far = params({
       view: makeView(
         orbit.ref.re.add(BigFloat.fromNumber(2000 * ps)),

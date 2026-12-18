@@ -23,10 +23,10 @@ precision highp float;
 precision highp int;
 precision highp sampler2D;
 
-uniform vec2 uResolution;      // device pixels
+uniform vec2 uOrigin;          // where the anchor lies, in gl_FragCoord pixels
 uniform float uPixelMant;      // pixel size = uPixelMant · 2^uPixelExp
 uniform int uPixelExp;
-uniform vec2 uRefOffsetMant;   // view centre − reference point, as FE
+uniform vec2 uRefOffsetMant;   // anchor − reference point, as FE
 uniform int uRefOffsetExp;
 uniform int uKind;             // 0 = Mandelbrot (δc = pixel), 1 = Julia (δz₀ = pixel)
 uniform int uMaxIter;
@@ -119,7 +119,7 @@ const int FAST_ABOVE = -50;  // switch to float32 once δ's exponent exceeds thi
 const int SLOW_BELOW = -60;  // and back to FE if it falls below this
 
 void main() {
-  vec2 off = gl_FragCoord.xy - 0.5 * uResolution;
+  vec2 off = gl_FragCoord.xy - uOrigin;
   FE pixel = feAdd(FE(uRefOffsetMant, uRefOffsetExp), feNorm(FE(off * uPixelMant, uPixelExp)));
   // (GLSL ES doesn't allow ?: on structs.)
   FE dc = FE(vec2(0.0), FE_ZERO_EXP);

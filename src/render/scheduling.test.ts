@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  makeTiles,
   stableMaxIter,
   ThroughputEstimator,
   tileSide,
@@ -27,32 +26,6 @@ describe('tiles', () => {
     // A smaller budget (a frame's, while the view moves) gives smaller tiles.
     expect(tileSide(1e-3, 1)).toBe(16);
     expect(tileSide(1e-5, 1)).toBe(256);
-  });
-
-  it('covers an area exactly, nearest the centre first', () => {
-    const area = { x: 0, y: 0, width: 300, height: 200 };
-    const tiles = makeTiles(area, 64);
-    const covered = tiles.reduce((sum, t) => sum + t.width * t.height, 0);
-    expect(covered).toBe(300 * 200);
-    for (const t of tiles) {
-      expect(t.width).toBeLessThanOrEqual(64);
-      expect(t.height).toBeLessThanOrEqual(64);
-      expect(t.x + t.width).toBeLessThanOrEqual(300);
-      expect(t.y + t.height).toBeLessThanOrEqual(200);
-    }
-    const centre = tiles[0];
-    expect(centre.x).toBeLessThanOrEqual(150);
-    expect(centre.x + centre.width).toBeGreaterThanOrEqual(150);
-  });
-
-  it('splits a tile within its own bounds', () => {
-    const tile = { x: 256, y: 512, width: 256, height: 100 };
-    const parts = makeTiles(tile, 32, 0, 0);
-    expect(parts.reduce((s, t) => s + t.width * t.height, 0)).toBe(25600);
-    expect(Math.min(...parts.map((t) => t.x))).toBe(256);
-    expect(Math.max(...parts.map((t) => t.y + t.height))).toBe(612);
-    // Ordered by distance from (0, 0).
-    expect(parts[0]).toMatchObject({ x: 256, y: 512 });
   });
 });
 

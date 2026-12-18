@@ -98,6 +98,44 @@ export async function samplePixels(
   );
 }
 
+/**
+ * Rendered colours as they are on screen, read from the tile cache rather
+ * than drawn afresh (pane-relative CSS px, dev-only renderer hook).
+ */
+export async function presentedPixels(
+  page: Page,
+  pane: Pane,
+  points: { x: number; y: number }[],
+): Promise<Rgb[]> {
+  return page.getByTestId(`${pane}-canvas`).evaluate(
+    (canvas, pts) =>
+      (
+        canvas as HTMLCanvasElement & {
+          __fractal: { presentedPixels(p: typeof pts): Rgb[] };
+        }
+      ).__fractal.presentedPixels(pts),
+    points,
+  );
+}
+
+export type TileStats = {
+  exactTiles: number;
+  previewTiles: number;
+  exactPixels: number;
+  previewPixels: number;
+};
+
+/** Running totals of tiles and texels the renderer has drawn (dev hook). */
+export async function tileStats(page: Page, pane: Pane): Promise<TileStats> {
+  return page
+    .getByTestId(`${pane}-canvas`)
+    .evaluate(
+      (canvas) =>
+        (canvas as unknown as { __fractal: { tileStats: TileStats } }).__fractal
+          .tileStats,
+    );
+}
+
 export function fractionMatching(a: Rgb[], b: Rgb[], tolerance = 24): number {
   let same = 0;
   a.forEach((p, i) => {

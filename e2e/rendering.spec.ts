@@ -1,13 +1,17 @@
 /**
- * The progressive renderer: recovery from a lost WebGL context, and the
- * moved picture being on screen at once while a deep view renders.
+ * The progressive renderer: recovery from a lost WebGL context, the moved
+ * picture being on screen at once while a deep view renders, and the tile
+ * cache (pans draw only new tiles, zooming in never shows a preview).
  */
 import { expect, test } from '@playwright/test';
 import {
   collapseProbe,
+  fractionMatching,
+  paneBox,
+  presentedPixels,
   sampleGrid,
   samplePixels,
-  paneBox,
+  tileStats,
   waitForRender,
 } from './helpers';
 
@@ -91,5 +95,123 @@ test.describe('deep views', () => {
     // Shown long before the new picture is finished.
     expect(result.pending).toBe(true);
     await waitForRender(page, 'mandelbrot');
+  });
+});
+
+test.describe('tile cache', () => {
+  test.use({ viewport: { width: 640, height: 400 } });
+  const DEEP = '/mandelbrot?m=0,1,1e-60&it=3000&orbit=0';
+
+  test('a pan draws only the tiles that come into view', async ({ page }) => {
+    await page.goto(DEEP);
+    await waitForRender(page, 'mandelbrot');
+    await collapseProbe(page, 'mandelbrot');
+    await waitForRender(page, 'mandelbrot');
+    const first = await tileStats(page, 'mandelbrot');
+    const box = await paneBox(page, 'mandelbrot');
+    const start = {
+      x: Math.round(box.x + box.width / 2),
+      y: Math.round(box.y + box.height / 2),
+    };
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(start.x + 40, start.y + 25, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    await waitForRender(page, 'mandelbrot');
+    const after = await tileStats(page, 'mandelbrot');
+    // The first picture drew every pixel on the canvas; the pan only the
+    // strips that came into view (which may get a quick preview first).
+    expect(after.exactPixels - first.exactPixels).toBeLessThan(
+      0.5 * first.exactPixels,
+    );
+
+    // What is on screen, kept tiles and new ones alike, is the picture a
+    // fresh render draws.
+    const grid = sampleGrid(box.width, box.height, 16);
+    const shown = await presentedPixels(page, 'mandelbrot', grid);
+    const fresh = await samplePixels(page, 'mandelbrot', grid);
+    expect(fractionMatching(shown, fresh, 8)).toBeGreaterThan(0.99);
+  });
+
+  test('zooming in shows the magnified picture, never a preview', async ({
+    page,
+  }) => {
+    await page.goto(DEEP);
+    await waitForRender(page, 'mandelbrot');
+    await collapseProbe(page, 'mandelbrot');
+    await waitForRender(page, 'mandelbrot');
+    const box = await paneBox(page, 'mandelbrot');
+    await page.mouse.move(
+      Math.round(box.x + box.width * 0.4),
+      Math.round(box.y + box.height * 0.6),
+    );
+    const before = await tileStats(page, 'mandelbrot');
+    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -100);
+    await page.waitForTimeout(300);
+    await waitForRender(page, 'mandelbrot');
+    const zoomed = await tileStats(page, 'mandelbrot');
+    expect(zoomed.previewTiles).toBe(before.previewTiles);
+    expect(zoomed.exactTiles).toBeGreaterThan(before.exactTiles);
+    const grid = sampleGrid(box.width, box.height, 16);
+    const shown = await presentedPixels(page, 'mandelbrot', grid);
+    const fresh = await samplePixels(page, 'mandelbrot', grid);
+    expect(fractionMatching(shown, fresh, 8)).toBeGreaterThan(0.99);
+
+    // Zooming back out to where it started finds that level's tiles.
+    await page.mouse.wheel(0, 300);
+    await page.waitForTimeout(300);
+    await waitForRender(page, 'mandelbrot');
+    const back = await tileStats(page, 'mandelbrot');
+    expect(back.exactTiles).toBe(zoomed.exactTiles);
+    expect(
+      fractionMatching(
+        await presentedPixels(page, 'mandelbrot', grid),
+        await samplePixels(page, 'mandelbrot', grid),
+        8,
+      ),
+    ).toBeGreaterThan(0.99);
+
+    // Zooming out further reveals edges, which are filled (by cached
+    // preview tiles or new ones) and then drawn in full.
+    await page.mouse.wheel(0, 300);
+    await page.waitForTimeout(300);
+    await waitForRender(page, 'mandelbrot');
+    const out = await tileStats(page, 'mandelbrot');
+    expect(out.exactTiles).toBeGreaterThan(back.exactTiles);
+    expect(
+      fractionMatching(
+        await presentedPixels(page, 'mandelbrot', grid),
+        await samplePixels(page, 'mandelbrot', grid),
+        8,
+      ),
+    ).toBeGreaterThan(0.99);
+  });
+
+  test('panning back shows the cached tiles without drawing them again', async ({
+    page,
+  }) => {
+    await page.goto(DEEP);
+    await waitForRender(page, 'mandelbrot');
+    await collapseProbe(page, 'mandelbrot');
+    await waitForRender(page, 'mandelbrot');
+    const box = await paneBox(page, 'mandelbrot');
+    const start = {
+      x: Math.round(box.x + box.width / 2),
+      y: Math.round(box.y + box.height / 2),
+    };
+    const drag = async (dx: number) => {
+      await page.mouse.move(start.x, start.y);
+      await page.mouse.down();
+      await page.mouse.move(start.x + dx, start.y, { steps: 4 });
+      await page.mouse.up();
+      await page.waitForTimeout(300);
+      await waitForRender(page, 'mandelbrot');
+    };
+    await drag(-300);
+    const away = await tileStats(page, 'mandelbrot');
+    await drag(300);
+    const back = await tileStats(page, 'mandelbrot');
+    expect(back.exactPixels).toBe(away.exactPixels);
   });
 });

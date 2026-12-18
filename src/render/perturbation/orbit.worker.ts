@@ -7,9 +7,10 @@
  * - `{ id, data, lenA, startB, lenB }`: the orbit, as soon as it is ready;
  * - `{ id, bla }` next, if the request asked for a BLA table (rendering
  *   starts without it, and speeds up once it arrives);
- * - `{ id, suggestedMaxIter }` last, if the request asked for sampling
- *   (sampling pixels can take several times as long as the orbit itself, so
- *   rendering starts without waiting for it). Sampling uses the BLA table.
+ * - `{ id, suggestedMaxIter, typicalMaxIter }` last, if the request asked for
+ *   sampling (see suggestMaxIter; both null if it has no suggestion).
+ *   Sampling pixels can take several times as long as the orbit itself, so
+ *   rendering starts without waiting for it. It uses the BLA table.
  */
 import { BigFloat, type BigComplex } from '../../math/bigfloat';
 import {
@@ -59,8 +60,10 @@ self.onmessage = (e: MessageEvent<OrbitRequestMessage>) => {
       return;
     }
   }
+  const suggestion = suggestMaxIter(orbit, target.sampleRadius!, bla);
   self.postMessage({
     id,
-    suggestedMaxIter: suggestMaxIter(orbit, target.sampleRadius!, bla),
+    suggestedMaxIter: suggestion?.limit ?? null,
+    typicalMaxIter: suggestion?.typical ?? null,
   });
 };

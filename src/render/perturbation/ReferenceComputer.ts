@@ -1,5 +1,6 @@
 import type { BigComplex } from '../../math/bigfloat';
 import type { BlaTable } from '../../math/bla';
+import type { IterationSuggestion } from '../../math/perturbation';
 import type { OrbitTarget, ReferenceOrbit } from '../../math/reference-orbit';
 import type { OrbitRequestMessage } from './orbit.worker';
 
@@ -40,7 +41,7 @@ export class ReferenceComputer {
   private readonly onProgress: (p: ReferenceProgress) => void;
   private readonly onSuggestion: (
     orbit: ReferenceOrbit,
-    suggestedMaxIter: number | null,
+    suggestion: IterationSuggestion | null,
   ) => void;
   private readonly onBla: (orbit: ReferenceOrbit, table: BlaTable) => void;
   private delivered: ReferenceOrbit | null = null;
@@ -50,7 +51,7 @@ export class ReferenceComputer {
     onProgress: (p: ReferenceProgress) => void,
     onSuggestion: (
       orbit: ReferenceOrbit,
-      suggestedMaxIter: number | null,
+      suggestion: IterationSuggestion | null,
     ) => void = () => {},
     onBla: (orbit: ReferenceOrbit, table: BlaTable) => void = () => {},
   ) {
@@ -103,6 +104,7 @@ export class ReferenceComputer {
           startB: e.data.startB,
           lenB: e.data.lenB,
           suggestedMaxIter: sampling ? undefined : null,
+          typicalMaxIter: sampling ? undefined : null,
           bla: bla ? undefined : null,
         };
         this.onResult(this.delivered);
@@ -112,7 +114,11 @@ export class ReferenceComputer {
       } else if ('suggestedMaxIter' in e.data) {
         this.finishOne(busy);
         if (this.delivered) {
-          this.onSuggestion(this.delivered, e.data.suggestedMaxIter);
+          const { suggestedMaxIter: limit, typicalMaxIter: typical } = e.data;
+          this.onSuggestion(
+            this.delivered,
+            limit === null ? null : { limit, typical },
+          );
         }
       }
     };

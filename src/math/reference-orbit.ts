@@ -69,8 +69,13 @@ export type ReferenceOrbit = OrbitTarget & {
   lenA: number;
   startB: number;
   lenB: number;
-  /** Iteration count that resolves the sampled pixels (when sampled). */
+  /**
+   * Suggested iteration limit, and the limit that resolves nearly all escaping
+   * samples (see suggestMaxIter in perturbation.ts): undefined while sampling,
+   * null if there is no suggestion.
+   */
   suggestedMaxIter?: number | null;
+  typicalMaxIter?: number | null;
   /** Its BLA table: undefined while it is being built, null if none was asked for. */
   bla?: BlaTable | null;
 };

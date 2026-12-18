@@ -210,6 +210,45 @@ test('the BLA table arrives after the orbit and before the suggestion', async ({
   expect(order.slice(0, 3)).toEqual(['data', 'bla', 'suggestedMaxIter']);
 });
 
+test('a mini-brot has its true shape after zooming in on it', async ({
+  page,
+}) => {
+  // With it=auto, the limit must follow the zoom: the one for 1e-7 shows this
+  // period-270 mini-brot as a blob about three times too large.
+  const errors = watchErrors(page);
+  await page.goto(
+    '/mandelbrot?m=-1.4845834148756,-1.69386596403651e-10,1e-7&pal=black-blue&orbit=0',
+  );
+  await waitForRender(page, 'mandelbrot');
+  await collapseProbe(page, 'mandelbrot');
+  const box = await paneBox(page, 'mandelbrot');
+  await page.mouse.move(
+    Math.round(box.x + box.width / 2),
+    Math.round(box.y + box.height / 2),
+  );
+  for (let i = 0; i < 20; i++) await page.mouse.wheel(0, -100);
+  await expect
+    .poll(async () =>
+      Number(new URL(page.url()).searchParams.get('m')?.split(',')[2]),
+    )
+    .toBeLessThan(5e-9);
+  await waitForRender(page, 'mandelbrot');
+  const readout = page.getByTestId('mandelbrot-readout');
+  await expect(readout).toContainText('20,000 iterations');
+  const grid = sampleGrid(box.width, box.height, 24);
+  const zoomed = await samplePixels(page, 'mandelbrot', grid);
+
+  // The same view with the limit set by hand.
+  const url = new URL(page.url());
+  await page.goto(`${url.pathname}${url.search}&it=20000`);
+  await waitForRender(page, 'mandelbrot');
+  const fresh = await samplePixels(page, 'mandelbrot', grid);
+  const black = fresh.filter(([, , b]) => b < 10).length;
+  expect(black).toBeGreaterThan(10);
+  expect(fractionMatching(zoomed, fresh, 8)).toBeGreaterThan(0.995);
+  expect(errors).toEqual([]);
+});
+
 test('zooming through the perturbation threshold keeps the cursor point fixed', async ({
   page,
 }) => {

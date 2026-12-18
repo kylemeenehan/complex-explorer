@@ -10,7 +10,7 @@
  *   skip most iterations with it.
  *
  * Frames are rendered progressively, and the amount of GPU work is bounded:
- * - A cost model (pixels × iteration limit ÷ measured throughput) sizes
+ * - A cost model (pixels × iterations ÷ measured throughput) sizes
  *   every draw call and every frame's batch to a few milliseconds, so the
  *   page and its input stay responsive and a mobile GPU never runs long
  *   enough to trip its watchdog (which loses the context).
@@ -154,17 +154,26 @@ type Mode = 'direct' | 'perturb';
  */
 type CostKey = Mode | 'bla';
 
-type Plan =
-  | { mode: 'direct'; params: RenderParams; maxIter: number }
+type Plan = {
+  params: RenderParams;
+  maxIter: number;
+  /**
+   * The iteration count the cost model goes by. An automatic limit can be far
+   * above what nearly every pixel needs (see suggestMaxIter): judging the
+   * work by it would teach the estimator too high a throughput. (Frames drawn
+   * while the view moves do allow for the limit: see tick.)
+   */
+  costIter: number;
+} & (
+  | { mode: 'direct' }
   | {
       mode: 'perturb';
-      params: RenderParams;
-      maxIter: number;
       orbit: ReferenceOrbit;
       offset: { mant: [number, number]; exp: number };
       /** The orbit's BLA table, if it is ready and serves this view. */
       bla: BlaTable | null;
-    };
+    }
+);
 
 /**
  * Do two plans draw the same picture (up to BLA's rounding-level error)? A
@@ -389,6 +398,30 @@ export function blaCovers(
   return Math.log2(farthestPx) + ps.log2() <= log2DcMax;
 }
 
+/**
+ * An automatic iteration limit comes from pixels sampled over the view the
+ * reference was made for. Once the view is more than this many times smaller
+ * or larger, the limit no longer fits it (too low a limit distorts mini-brots
+ * while zooming in on them), and it must be sampled again.
+ */
+const RESAMPLE_ZOOM = 2;
+
+/** Is the orbit's suggested iteration limit out of date for this view? */
+export function suggestionStale(
+  orbit: ReferenceOrbit,
+  params: RenderParams,
+): boolean {
+  // While the suggestion is being computed, let it finish: asking for a new
+  // reference would cancel it, and the BLA table, again and again in a zoom.
+  if (!params.autoIter || orbit.suggestedMaxIter === undefined) return false;
+  // Made for a fixed limit, so never sampled.
+  if (orbit.sampleRadius === undefined) return true;
+  // Too deep to sample (the radius underflowed): a new one would be the same.
+  if (orbit.sampleRadius === 0) return false;
+  const zoom = params.view.r.log2() - Math.log2(orbit.sampleRadius);
+  return Math.abs(zoom) > Math.log2(RESAMPLE_ZOOM);
+}
+
 /** The largest tile side in TILE_SIZES whose estimated cost fits the budget. */
 export function tileSide(
   costPerPixelMs: number,
@@ -567,6 +600,8 @@ export class FractalRenderer {
   private viewChangedAt = -Infinity;
   /** The automatic iteration limit last used (for stableMaxIter). */
   private autoMaxIter: number | null = null;
+  /** The typical iteration count last suggested (see Plan.costIter). */
+  private autoTypicalIter: number | null = null;
   private presentedAt = -Infinity;
   private frame = 0;
   private resizeObserver?: ResizeObserver;
@@ -602,9 +637,12 @@ export class FractalRenderer {
     this.references = new ReferenceComputer(
       (orbit) => this.setReference(orbit),
       options.onReferenceProgress ?? (() => {}),
-      (orbit, suggested) => {
-        orbit.suggestedMaxIter = suggested;
-        if (orbit === this.orbit && this.params?.autoIter) this.invalidate();
+      (orbit, suggestion) => {
+        orbit.suggestedMaxIter = suggestion?.limit ?? null;
+        orbit.typicalMaxIter = suggestion?.typical ?? null;
+        if (orbit !== this.orbit) return;
+        this.wakeWaiters();
+        if (this.params?.autoIter) this.invalidate();
       },
       (orbit, table) => this.setBla(orbit, table),
     );
@@ -749,10 +787,14 @@ export class FractalRenderer {
     if (this.disposed) return;
     this.orbit = orbit;
     if (this.live) this.uploadOrbit(orbit);
+    this.wakeWaiters();
+    this.invalidate();
+  }
+
+  private wakeWaiters() {
     const waiters = this.orbitWaiters;
     this.orbitWaiters = [];
     waiters.forEach((w) => w());
-    this.invalidate();
   }
 
   /**
@@ -785,11 +827,19 @@ export class FractalRenderer {
     return this.drawn?.allBla ?? false;
   }
 
-  /** Resolves once the current params can be drawn (a reference orbit is ready if needed). */
+  /**
+   * Resolves once the current params can be drawn as they should finally look:
+   * a reference orbit is ready if needed, and so is an automatic limit.
+   */
   ready(): Promise<void> {
     return new Promise((resolve) => {
       const check = () => {
-        if (this.plan()) resolve();
+        const plan = this.plan();
+        const sampling =
+          plan?.mode === 'perturb' &&
+          plan.params.autoIter &&
+          plan.orbit.suggestedMaxIter === undefined;
+        if (plan && !sampling) resolve();
         else this.orbitWaiters.push(check);
       };
       check();
@@ -874,7 +924,8 @@ export class FractalRenderer {
     const params = this.params;
     if (!params) return null;
     if (!isDeep(params.view)) {
-      return { mode: 'direct', params, maxIter: params.maxIter };
+      const maxIter = params.maxIter;
+      return { mode: 'direct', params, maxIter, costIter: maxIter };
     }
 
     const size = {
@@ -901,7 +952,8 @@ export class FractalRenderer {
       // A table that no longer serves the view (zoomed out, or a lower
       // bailout) calls for a new one. No table yet (still being built) or
       // none at all (its worker failed: a new one would fail too) doesn't.
-      (!orbit.bla || bla !== null);
+      (!orbit.bla || bla !== null) &&
+      !suggestionStale(orbit, params);
     if (!fresh && !pendingOk) {
       this.references.request(referenceTargetFor(params, size));
     }
@@ -923,6 +975,7 @@ export class FractalRenderer {
         }
       : { mant: [0, 0] as [number, number], exp: -100000 };
     let maxIter = params.maxIter;
+    let costIter = maxIter;
     if (params.autoIter) {
       let desired = Math.max(maxIter, orbit.suggestedMaxIter ?? 0);
       // While this orbit's suggestion is still being computed, don't drop
@@ -936,11 +989,20 @@ export class FractalRenderer {
         maxIter = Math.min(maxIter, orbit.maxIter);
       }
       this.autoMaxIter = maxIter;
+      // As for the limit, keep to the last value while sampling.
+      if (orbit.typicalMaxIter !== undefined) {
+        this.autoTypicalIter = orbit.typicalMaxIter;
+      }
+      costIter = Math.min(
+        maxIter,
+        Math.max(params.maxIter, this.autoTypicalIter ?? 0),
+      );
     }
     return {
       mode: 'perturb',
       params,
       maxIter,
+      costIter,
       orbit,
       offset,
       bla: this.blaEnabled ? bla : null,
@@ -1073,9 +1135,10 @@ export class FractalRenderer {
     }
   }
 
-  /** Estimated GPU milliseconds per pixel for a plan. */
-  private costPerPixel(plan: Plan): number {
-    return plan.maxIter / this.throughput.get(costKey(plan));
+  /** Estimated GPU milliseconds per pixel for a plan, typical or at worst. */
+  private costPerPixel(plan: Plan, worst = false): number {
+    const iterations = worst ? plan.maxIter : plan.costIter;
+    return iterations / this.throughput.get(costKey(plan));
   }
 
   private makeJob(plan: Plan, width: number, height: number): Job {
@@ -1228,7 +1291,13 @@ export class FractalRenderer {
 
     const display = this.display![this.front];
     const preview = this.preview!;
-    const perPixel = this.costPerPixel(job.plan);
+    // While the view moves, every frame must be on time, so allow for tiles
+    // where all pixels run to the limit: the centre, drawn first, is often the
+    // inside of the mini-brot being zoomed in on.
+    const perPixel = this.costPerPixel(
+      job.plan,
+      schedule === SCHEDULES.interactive,
+    );
     // Tiles are queued at the largest size and split as the throughput
     // estimate requires, so they grow again as the estimate improves.
     // No tile may exceed the frame's budget: one 4 ms tile per presented
@@ -1239,7 +1308,6 @@ export class FractalRenderer {
     );
     const firstPass = job.pass;
     let estimateMs = 0;
-    let pixels = 0;
     while (job.pass < job.passes.length) {
       const pass = job.passes[job.pass];
       const target = pass.scale === 1 ? display : preview;
@@ -1269,7 +1337,6 @@ export class FractalRenderer {
         );
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         estimateMs += ms;
-        pixels += t.width * t.height;
         pass.next++;
       }
       gl.disable(gl.SCISSOR_TEST);
@@ -1290,7 +1357,7 @@ export class FractalRenderer {
     const issued: Batch = {
       fence: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!,
       mode: costKey(job.plan),
-      work: pixels * job.plan.maxIter,
+      work: estimateMs * this.throughput.get(costKey(job.plan)),
       estimateMs,
       budgetMs: schedule.budgetMs,
       issuedAt: performance.now(),

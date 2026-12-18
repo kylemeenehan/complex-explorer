@@ -662,8 +662,8 @@ export class FractalRenderer {
   private baseGrid: Grid | null = null;
   /** The preview grid being drawn on, if any. */
   private previewGrid: Grid | null = null;
-  /** The pixel size at the last view change, to tell zooms from pans. */
-  private lastPixelSize: BigFloat | null = null;
+  /** The view's radius at the last view change, to tell zooms from pans. */
+  private lastZoomRadius: BigFloat | null = null;
   /** A zoom is in progress: check again next frame whether it has paused. */
   private zooming = false;
   /** What the current params draw, and the tiles to draw for it. */
@@ -1140,7 +1140,7 @@ export class FractalRenderer {
     this.exactGrid = null;
     this.baseGrid = null;
     this.previewGrid = null;
-    this.lastPixelSize = null;
+    this.lastZoomRadius = null;
     this.zooming = false;
     this.current = null;
     this.queue = [];
@@ -1159,8 +1159,10 @@ export class FractalRenderer {
       CACHE_SCREENS * across(TILE),
       Math.floor(MAX_CACHE_BYTES / slotBytes),
     );
-    // Room for two canvases' worth of the finest preview.
-    const preview = 2 * across(PREVIEW_TILE * PREVIEW_SCALES[0]);
+    // Room for a canvas's worth of the finest preview: the most one queue
+    // can ask for (tiles waiting to be drawn are never evicted). Older
+    // previews give way, least recently shown first.
+    const preview = across(PREVIEW_TILE * PREVIEW_SCALES[0]);
     let changed = false;
     if (!this.exactAtlas || this.exactAtlas.requested < exact) {
       this.deleteAtlas(this.exactAtlas);
@@ -1438,7 +1440,8 @@ export class FractalRenderer {
 
   /**
    * Which tiles of a store to give up first for a new one: tiles of another
-   * style, then tiles not shown last frame, least recently shown first.
+   * style and previews at another iteration limit, then tiles not shown last
+   * frame, least recently shown first.
    * Tiles waiting to be drawn and the exact grid's tiles on the canvas are
    * kept.
    */
@@ -1458,6 +1461,13 @@ export class FractalRenderer {
         return null;
       }
       if (!style || !sameStyle(e.grid.style, style)) return 0;
+      // A preview at another iteration limit no longer counts as cover.
+      if (
+        store === this.previewAtlas?.store &&
+        e.maxIter !== this.current?.plan.maxIter
+      ) {
+        return 0;
+      }
       return e.lastUsed < store.now ? 1 : 2;
     };
   }
@@ -1621,13 +1631,15 @@ export class FractalRenderer {
       const shownSize = `${size.width}×${size.height}`;
       moved = this.shownView !== view || this.shownSize !== shownSize;
       const ps = pixelSize(view, size);
-      // While the pixel size changes from frame to frame, the cached tiles
+      // While the view's scale changes from frame to frame, the cached tiles
       // are shown scaled and nothing is drawn at full resolution (it would
       // be out of date by the next frame). Previews still fill what nothing
-      // covers.
+      // covers. A resize also changes the pixel size, but it is not a zoom:
+      // the canvas's first measurement, for one, must not hold back the
+      // first sharp tiles.
       this.zooming =
-        this.lastPixelSize !== null && !ps.equals(this.lastPixelSize);
-      this.lastPixelSize = ps;
+        this.lastZoomRadius !== null && !view.r.equals(this.lastZoomRadius);
+      this.lastZoomRadius = view.r;
       const plan = this.plan();
       if (plan && plan.maxIter !== this.reportedIterations) {
         this.reportedIterations = plan.maxIter;
@@ -1855,11 +1867,18 @@ export class FractalRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     const style = styleOf(params);
     const exact = this.exactGrid;
+    const maxIter = this.current?.plan.maxIter;
+    // Bottom to top: tiles of another picture; preview tiles drawn at
+    // another iteration limit (at a low one, much of the view shows as
+    // inside, so they are only a stopgap where nothing else is cached); the
+    // rest of this picture, coarse first; the exact grid.
     const layers: {
       atlas: Atlas;
       grid: Grid;
       p: { scale: number; x: number; y: number };
       rank: number;
+      /** Preview tiles only: draw those at another limit (true) or this one. */
+      stale?: boolean;
     }[] = [];
     for (const atlas of [this.exactAtlas, this.previewAtlas]) {
       if (!atlas) continue;
@@ -1872,8 +1891,14 @@ export class FractalRenderer {
         ) {
           continue;
         }
-        const rank = grid === exact ? 2 : sameStyle(grid.style, style) ? 1 : 0;
-        layers.push({ atlas, grid, p, rank });
+        if (!sameStyle(grid.style, style)) {
+          layers.push({ atlas, grid, p, rank: 0 });
+        } else if (atlas === this.previewAtlas) {
+          layers.push({ atlas, grid, p, rank: 1, stale: true });
+          layers.push({ atlas, grid, p, rank: 2, stale: false });
+        } else {
+          layers.push({ atlas, grid, p, rank: grid === exact ? 3 : 2 });
+        }
       }
     }
     layers.sort((a, b) => a.rank - b.rank || b.p.scale - a.p.scale);
@@ -1886,11 +1911,12 @@ export class FractalRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(prog.loc('uAtlas'), 0);
     gl.uniform2f(prog.loc('uCanvas'), size.width, size.height);
-    for (const { atlas, grid, p } of layers) {
+    for (const { atlas, grid, p, stale } of layers) {
       const { store } = atlas;
       const span = grid.tile * p.scale;
       let n = 0;
       for (const e of store.entries(grid)) {
+        if (stale !== undefined && stale === (e.maxIter === maxIter)) continue;
         const x = p.x + e.tx * span;
         const y = p.y + e.ty * span;
         if (x >= size.width || y >= size.height) continue;
